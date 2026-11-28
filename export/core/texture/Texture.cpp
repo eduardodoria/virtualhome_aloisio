@@ -3,20 +3,24 @@
 
 #include "Texture.h"
 
+#include "Engine.h"
+#include "manager/SceneManager.h"
 #include "render/SystemRender.h"
 
 using namespace doriax;
 
 namespace {
-    // owns the face data, a project switch frees the Texture before the render queue runs
+    // weak so the pool can still replace the data, and dropped data already freed its pixels
     struct TextureFaceCleanup{
-        std::shared_ptr<std::array<TextureData,6>> data;
+        std::weak_ptr<std::array<TextureData,6>> data;
         size_t face;
     };
 
     void cleanupTextureFace(void* cleanupData){
         TextureFaceCleanup* cleanup = static_cast<TextureFaceCleanup*>(cleanupData);
-        TextureData::cleanupTexture(&cleanup->data->at(cleanup->face));
+        if (auto data = cleanup->data.lock()){
+            TextureData::cleanupTexture(&data->at(cleanup->face));
+        }
         delete cleanup;
     }
 }
@@ -511,6 +515,13 @@ TextureRender* Texture::getRender(TextureRender* fallBackTexture){
         return &framebuffer->getRender().getColorTexture();
     }
 
+    // an empty render means try again, and is kept between tries
+    std::shared_ptr<TextureRender> waiting = (render && !render->isCreated()) ? render : nullptr;
+    auto wait = [&](){
+        render = waiting ? waiting : std::make_shared<TextureRender>();
+        return render.get();
+    };
+
     // Fast path: GPU texture already created and cached.
     render = TexturePool::get(getRenderId());
     if (render){
@@ -519,8 +530,7 @@ TextureRender* Texture::getRender(TextureRender* fallBackTexture){
 
     TextureLoadResult texResult = load();
     if (texResult.state == ResourceLoadState::Loading){
-        render = std::make_shared<TextureRender>();
-        return render.get();
+        return wait();
     }
 
     if (texResult.state != ResourceLoadState::Finished || !hasTexturePixels(data, numFaces)){
@@ -528,11 +538,17 @@ TextureRender* Texture::getRender(TextureRender* fallBackTexture){
     }
 
     if (!id.empty()){
+        // a few per frame, unless a loading scene covers the wait
+        if (Engine::isAsyncLoading() && !SceneManager::isLoading() && !TexturePool::canUpload()){
+            return wait();
+        }
         render = TexturePool::get(getRenderId(), type, data, minFilter, magFilter, wrapU, wrapV);
     }
 
     if (render && releaseDataAfterLoad && data){
         for (int f = 0; f < numFaces; f++){
+            // freed here either way, and by the data if it goes before the cleanup
+            data->at(f).setDataOwned(true);
             SystemRender::scheduleCleanup(cleanupTextureFace, new TextureFaceCleanup{data, (size_t)f});
         }
     }

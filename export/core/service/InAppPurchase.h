@@ -142,6 +142,11 @@ namespace doriax {
 
     // Google Play Billing on Android and StoreKit 2 on iOS. Results arrive as events at the start of a frame.
     // Acknowledge or consume a purchase within three days, or Google Play refunds it.
+    /// One-time products, consumable or not, and subscriptions, through Google Play Billing on Android
+    /// and StoreKit 2 on iOS. Exports include it only when Google Play Billing is enabled in the
+    /// project's Android settings, or App Store Purchases in its iOS settings. On every other platform
+    /// the calls report `BILLING_UNAVAILABLE` through their events.
+    /// https://docs.doriax.org/reference/classes/inapppurchase/
     class DORIAX_API InAppPurchase {
 
         friend class Engine;
@@ -167,23 +172,47 @@ namespace doriax {
 
     public:
         // Calls before onInitialized reports OK fail with SERVICE_DISCONNECTED
+        /// Connects to the store. `onInitialized(response, message)` reports `OK` once it is ready, and
+        /// every call before that fails with `SERVICE_DISCONNECTED`. Calling `initialize()` again while
+        /// connected reports `OK` again.
         static void initialize();
         static bool isReady();
 
         // Results go to getProducts and getProduct
+        /// Fetches the details of these products, which must all be of `type`: their localized names,
+        /// descriptions, prices and, for subscriptions, plans and offers. `onProductsQueried(response,
+        /// message)` reports when they are stored, and products the store does not know are left out. On
+        /// iOS so are products of the other type, and the message names both kinds. An empty list reports
+        /// `DEVELOPER_ERROR`. In Lua, pass a table of strings.
         static void queryProducts(const std::vector<std::string>& productIds, ProductType type);
+        /// The products queried so far. `getProduct()` returns an empty `ProductDetails` for a product that
+        /// was not queried, so check `hasProduct()` first.
         static bool hasProduct(const std::string& productId);
+        /// The products queried so far. `getProduct()` returns an empty `ProductDetails` for a product that
+        /// was not queried, so check `hasProduct()` first.
         static ProductDetails getProduct(const std::string& productId);
         static std::vector<ProductDetails> getProducts();
 
         // Needs the product queried first. An empty offerToken buys the first base plan.
         // iOS ignores offerToken: a product has one plan, with its introductory offer.
+        /// Opens the store's purchase screen for a queried product. The result is `onPurchaseUpdated` for a
+        /// completed or pending purchase, or `onPurchaseFailed(productId, response, message)`, for example
+        /// with `USER_CANCELED`, `ITEM_ALREADY_OWNED`, or `ITEM_UNAVAILABLE` for a product that was not
+        /// queried.
         static void purchase(const std::string& productId, const std::string& offerToken = "");
         // KEEP_EXISTING carries the old plan's payments over and ignores offerToken.
         // iOS just buys the product, and the App Store replaces the one in its group.
+        /// Replaces an owned subscription with another plan or product, an upgrade or a downgrade.
+        /// `oldPurchaseToken` must belong to a purchase in `getPurchases()`, so query `SUBS` purchases
+        /// first; otherwise `onPurchaseFailed` reports `DEVELOPER_ERROR`. `mode` decides how the time left
+        /// on the old plan is billed. `KEEP_EXISTING` keeps the old plan's payment schedule and ignores
+        /// `offerToken`.
         static void changeSubscription(const std::string& productId, const std::string& offerToken, const std::string& oldPurchaseToken, SubscriptionReplacementMode mode = SubscriptionReplacementMode::WITH_TIME_PRORATION);
 
         // On iOS, acknowledging or consuming finishes the purchase's transactions
+        /// Settle a `PURCHASED` purchase. Google Play refunds one left unsettled for three days, and the
+        /// App Store delivers it again at every launch. On iOS, settling finishes the purchase's
+        /// transactions.
         static void acknowledgePurchase(const std::string& purchaseToken);
         // Consuming also acknowledges, and lets the product be bought again. Grant and save it first,
         // once per purchaseToken: a purchase can be reported twice, and never again once consumed.
@@ -191,20 +220,42 @@ namespace doriax {
 
         // Reports owned purchases with onPurchaseUpdated, then onPurchasesQueried.
         // Call it at startup and on resume.
+        /// Asks the store for the player's purchases of `type`: active subscriptions, products bought once,
+        /// and consumables not consumed yet. Each one is reported through `onPurchaseUpdated` with
+        /// `restored` set, then `onPurchasesQueried(type, response, message)` fires. With `OK`, the result
+        /// replaces the stored purchases of that type, so refunded and expired ones go away.
         static void queryPurchases(ProductType type);
         // For a Restore Purchases button: queries both types, after an account sync on iOS
+        /// For a Restore Purchases button: queries the purchases of both types, as two `queryPurchases`
+        /// calls do. On iOS it first syncs the player's App Store account, which may ask them to sign in; a
+        /// failed sync reports its error through both `onPurchasesQueried` events. Apple's review
+        /// guidelines ask apps to offer a way to restore purchases that can be restored.
         static void restorePurchases();
+        /// The purchases known in this session, from purchase screens and `queryPurchases`, less the
+        /// consumed ones. `isPurchased()` is true when one of them includes the product, is `PURCHASED`,
+        /// and is not `suspended`. It does not check acknowledgment.
         static std::vector<PurchaseDetails> getPurchases();
         static bool isPurchased(const std::string& productId);
 
         // Hashed user ids that Google Play uses against fraud. iOS sends a UUID account id as appAccountToken.
+        /// A hashed id of the player's account in your game, and of a profile within it, attached to the
+        /// next purchases. Google Play uses them against fraud, and they come back in `PurchaseDetails` for
+        /// your server. Never pass plain personal data.
         static void setObfuscatedAccountId(const std::string& accountId);
         static void setObfuscatedProfileId(const std::string& profileId);
 
         // The store's subscription management, for one subscription or all of them.
         // iOS shows it over the game and queries the subscriptions again when it closes.
+        /// Opens the store's subscription management, on one subscription or on all of them, where the
+        /// player can cancel or fix a payment. On Android it opens Google Play's subscription center. On
+        /// iOS it shows Apple's subscription sheet over the game, on the product's subscription group from
+        /// iOS 17, and queries the subscriptions again when it closes.
         static void openSubscriptionManagement(const std::string& productId = "");
         // Messages about subscription payment problems, which iOS shows by itself
+        /// Lets Google Play show its messages about subscription payment problems, such as a declined card.
+        /// When the player fixes the payment, subscription purchases are queried again, and
+        /// `onPurchaseUpdated` reports the subscription without `suspended`. It does nothing on iOS, which
+        /// shows these messages by itself.
         static void showInAppMessages();
 
         static FunctionSubscribe<void(BillingResponse, std::string)> onInitialized;

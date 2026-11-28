@@ -13,6 +13,9 @@
 #include <string>
 
 namespace doriax {
+    /// Static helpers for encoding and decoding binary data as base64 strings. Useful for embedding
+    /// small payloads in JSON/YAML or for network/save serialization.
+    /// https://docs.doriax.org/reference/classes/base64/
     class DORIAX_API Base64 {
     private:
         static const std::string base64_chars;

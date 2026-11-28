@@ -6,7 +6,8 @@
 
 #include "buffer/Buffer.h"
 #include "texture/Texture.h"
-#include "shader/ShaderUniforms.h"
+#include "shader/ShaderParameters.h"
+#include "shader/ShaderTextures.h"
 #include <string>
 
 namespace doriax{
@@ -20,18 +21,18 @@ namespace doriax{
         Matrix4 skyViewProjectionMatrix;
 
         ObjectRender render;
-        std::shared_ptr<ShaderRender> shader;
-        // optional user-forked shader: project-relative base path (no extension),
-        // empty = built-in. customShaderId is the resolved id for ShaderPool keys.
-        std::string customShader;
+        std::shared_ptr<ShaderRender> shaderRender;
+        // .glsl file with the shader hooks, the scene default when empty
+        std::string shader;
         uint16_t customShaderId = 0;
         int slotVSParams = -1;
         int slotFSParams = -1;
-        // values of the fork's custom uniform blocks, by member name
+        // values of the shader's declared parameters, by name
         ShaderUniformValues shaderUniforms;
+        ShaderTextureValues shaderTextures;
         bool needUpdateShaderUniforms = false;
-        CustomUniformBlock customVSParams;
-        CustomUniformBlock customFSParams;
+        ShaderParameterBlock paramsVS;
+        ShaderParameterBlock paramsFS;
 
         Texture texture;
         Vector4 color = Vector4(1.0, 1.0, 1.0, 1.0); //sRGB

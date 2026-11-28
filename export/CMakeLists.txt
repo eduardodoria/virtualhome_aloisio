@@ -9,11 +9,13 @@ endif()
 option(DORIAX_PHYSICS_2D "Enable Box2D-based 2D physics" ON)
 option(DORIAX_PHYSICS_3D "Enable Jolt-based 3D physics" ON)
 option(DORIAX_ADMOB "Link Google Mobile Ads into iOS builds" ON)
+option(DORIAX_HEADLESS "Build a Linux server without window, graphics and sound" OFF)
 option(DORIAX_STOREKIT "Compile StoreKit in-app purchases into iOS builds" ON)
 set(DORIAX_WEB_PORTALS none crazygames poki gamedistribution yandex youtube)
 set(DORIAX_WEB_PORTAL none CACHE STRING "Game portal SDK of web builds")
 set_property(CACHE DORIAX_WEB_PORTAL PROPERTY STRINGS ${DORIAX_WEB_PORTALS})
 set(DORIAX_WEB_PORTAL_GAME_ID "" CACHE STRING "Game ID for web portals that need one, like GameDistribution")
+set(DORIAX_WEB_MAX_PIXEL_RATIO 2 CACHE STRING "Most framebuffer pixels per CSS pixel of web builds")
 
 # =============================================================
 # STANDALONE PROJECT SETUP
@@ -66,6 +68,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(DORIAX_STOREKIT OFF)
     set(DORIAX_WEB_PORTAL none)
     set(DORIAX_WEB_PORTAL_GAME_ID "")
+    set(DORIAX_WEB_MAX_PIXEL_RATIO 2)
     if(NOT DEFINED DORIAX_VSYNC_ENABLED)
         set(DORIAX_VSYNC_ENABLED ON)
     endif()
@@ -235,9 +238,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         endif()
         if(NOT DORIAX_WEB_PORTAL STREQUAL "none")
             string(TOUPPER "${DORIAX_WEB_PORTAL}" WEB_PORTAL_NAME)
-            add_definitions("-DDORIAX_WEB_PORTAL_${WEB_PORTAL_NAME}")
-            add_definitions("-DDORIAX_WEB_PORTAL_GAME_ID=\"${DORIAX_WEB_PORTAL_GAME_ID}\"")
+            # only these files read them, so switching portals rebuilds no other
+            set_property(SOURCE ${DORIAX_ROOT}/platform/emscripten/WebPortals.cpp ${DORIAX_ROOT}/platform/emscripten/DoriaxWeb.cpp
+                APPEND PROPERTY COMPILE_DEFINITIONS
+                "DORIAX_WEB_PORTAL_${WEB_PORTAL_NAME}" "DORIAX_WEB_PORTAL_GAME_ID=\"${DORIAX_WEB_PORTAL_GAME_ID}\"")
         endif()
+        set_property(SOURCE ${DORIAX_ROOT}/platform/emscripten/DoriaxWeb.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+            "DORIAX_WEB_MAX_PIXEL_RATIO=${DORIAX_WEB_MAX_PIXEL_RATIO}")
 
         set(CMAKE_EXECUTABLE_SUFFIX ".html")
 
@@ -434,10 +441,17 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         endif()
     endif()
 
+    if(DORIAX_HEADLESS AND NOT CMAKE_SYSTEM_NAME MATCHES "Linux|FreeBSD")
+        message(FATAL_ERROR "DORIAX_HEADLESS builds a Linux server only")
+    endif()
+
     if((CMAKE_SYSTEM_NAME STREQUAL "Linux") OR (CMAKE_SYSTEM_NAME STREQUAL "FreeBSD"))
         # The native X11 backend creates a GLX context or a Vulkan surface and
-        # swapchain.
-        if(GRAPHIC_BACKEND STREQUAL "glcore")
+        # swapchain. A headless server has neither and draws nothing.
+        if(DORIAX_HEADLESS)
+            add_definitions("-DSOKOL_DUMMY_BACKEND")
+            add_definitions("-DDORIAX_HEADLESS")
+        elseif(GRAPHIC_BACKEND STREQUAL "glcore")
             add_definitions("-DSOKOL_GLCORE")
         elseif(GRAPHIC_BACKEND STREQUAL "vulkan")
             add_definitions("-DSOKOL_VULKAN")
@@ -457,28 +471,41 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
         add_definitions("-DDORIAX_LINUX")
 
-        find_package(X11 REQUIRED)
+        if(DORIAX_HEADLESS)
+            set(PLATFORM_ROOT ${DORIAX_ROOT}/platform/headless)
 
-        set(PLATFORM_ROOT ${DORIAX_ROOT}/platform/linux)
+            list(APPEND PLATFORM_SOURCE
+                ${PLATFORM_ROOT}/main.cpp
+            )
 
-        list(APPEND PLATFORM_SOURCE
-            ${PLATFORM_ROOT}/DoriaxLinux.cpp
-            ${PLATFORM_ROOT}/WindowLinux.cpp
-            ${PLATFORM_ROOT}/SystemLinux.cpp
-            ${PLATFORM_ROOT}/LinuxInputRouter.cpp
-            ${PLATFORM_ROOT}/GamepadLinux.cpp
-            ${PLATFORM_ROOT}/GamepadDB.cpp
-            ${PLATFORM_ROOT}/main.cpp
-        )
+            list(APPEND PLATFORM_LIBS
+                dl m
+            )
+        else()
+            find_package(X11 REQUIRED)
 
-        # GamepadDB parses the community mapping database in common/
-        include_directories(${DORIAX_ROOT}/platform/common)
+            set(PLATFORM_ROOT ${DORIAX_ROOT}/platform/linux)
 
-        list(APPEND PLATFORM_LIBS
-            X11::X11 dl m
-        )
+            list(APPEND PLATFORM_SOURCE
+                ${PLATFORM_ROOT}/DoriaxLinux.cpp
+                ${PLATFORM_ROOT}/WindowLinux.cpp
+                ${PLATFORM_ROOT}/SystemLinux.cpp
+                ${PLATFORM_ROOT}/LinuxInputRouter.cpp
+                ${PLATFORM_ROOT}/GamepadLinux.cpp
+                ${PLATFORM_ROOT}/GamepadDB.cpp
+                ${PLATFORM_ROOT}/main.cpp
+            )
 
-        if(GRAPHIC_BACKEND STREQUAL "vulkan")
+            # GamepadDB parses the community mapping database in common/
+            include_directories(${DORIAX_ROOT}/platform/common)
+
+            list(APPEND PLATFORM_LIBS
+                X11::X11 dl m
+            )
+        endif()
+
+        if(DORIAX_HEADLESS)
+        elseif(GRAPHIC_BACKEND STREQUAL "vulkan")
             # The device and swapchain are the same on every desktop; only the
             # surface differs, so the backend passes that in.
             list(APPEND PLATFORM_SOURCE
@@ -784,6 +811,7 @@ include_directories(core/ecs)
 include_directories(core/io)
 include_directories(core/manager)
 include_directories(core/math)
+include_directories(core/networking)
 include_directories(core/object)
 include_directories(core/object/sound)
 include_directories(core/object/ui)
@@ -915,6 +943,9 @@ set(DORIAX_SRCS
     core/math/Vector2.cpp
     core/math/Vector3.cpp
     core/math/Vector4.cpp
+    core/networking/Network.cpp
+    core/networking/NetworkSession.cpp
+    core/networking/Packet.cpp
     core/object/Bone.cpp
     core/object/Camera.cpp
     core/object/EntityHandle.cpp
@@ -964,6 +995,7 @@ set(DORIAX_SRCS
     core/render/SystemRender.cpp
     core/render/TextureRender.cpp
     core/script/LuaBinding.cpp
+    core/script/LuaDebugger.cpp
     core/script/LuaFunctionBase.cpp
     core/script/LuaScript.cpp
     core/script/ScriptBase.cpp
@@ -981,9 +1013,11 @@ set(DORIAX_SRCS
     core/service/WebPortal.cpp
     core/shader/ShaderData.cpp
     core/shader/ShaderDataSerializer.cpp
+    core/shader/ShaderParameters.cpp
     core/shader/ShaderUniforms.cpp
     core/subsystem/ActionSystem.cpp
     core/subsystem/AudioSystem.cpp
+    core/subsystem/NetworkSystem.cpp
     core/subsystem/MeshSystem.cpp
     core/subsystem/PhysicsSystem.cpp
     core/subsystem/RenderSystem.cpp
@@ -1003,6 +1037,18 @@ set(DORIAX_SRCS
     core/util/XMLUtils.cpp
 )
 
+# A browser has no UDP, and its WebSocket is the page's own
+if(EMSCRIPTEN)
+    list(APPEND DORIAX_SRCS
+        core/networking/WebSocketTransportWeb.cpp
+    )
+else()
+    list(APPEND DORIAX_SRCS
+        core/networking/ENetTransport.cpp
+        core/networking/WebSocketTransport.cpp
+    )
+endif()
+
 if(DORIAX_PHYSICS_2D)
     list(APPEND DORIAX_SRCS
         core/object/physics/Body2D.cpp
@@ -1015,6 +1061,8 @@ endif()
 if(DORIAX_PHYSICS_3D)
     list(APPEND DORIAX_SRCS
         core/object/physics/Body3D.cpp
+        core/object/physics/Character3D.cpp
+        core/object/physics/Collider3D.cpp
         core/object/physics/CollideShapeResult3D.cpp
         core/object/physics/Contact3D.cpp
         core/object/physics/Joint3D.cpp
@@ -1052,6 +1100,13 @@ target_link_libraries(doriax PRIVATE Threads::Threads)
 
 if(EMSCRIPTEN AND EMSCRIPTEN_THREAD_SUPPORT)
 	target_compile_options(doriax PRIVATE -pthread)
+endif()
+
+# Sockets of core/networking
+if(EMSCRIPTEN)
+    target_link_libraries(doriax PUBLIC websocket.js)
+elseif(WIN32)
+    target_link_libraries(doriax PUBLIC ws2_32 winmm)
 endif()
 
 target_link_libraries(
@@ -1096,9 +1151,6 @@ endif()
 # C++ scripts link only the engine library, so it has to export the physics libraries
 if(DORIAX_SHARED AND DORIAX_PHYSICS_2D)
     target_compile_definitions(box2d PRIVATE box2d_EXPORTS)
-    if(MINGW)
-        target_compile_options(box2d PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/platform/win/Box2DExport.h\"")
-    endif()
 endif()
 
 if(DORIAX_SHARED AND DORIAX_PHYSICS_3D)

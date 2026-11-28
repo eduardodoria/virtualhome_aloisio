@@ -58,6 +58,7 @@ EntityRegistry::EntityRegistry() {
 #ifdef DORIAX_PHYSICS_3D
     registerComponent<Body3DComponent>();
     registerComponent<Joint3DComponent>();
+    registerComponent<Character3DComponent>();
 #endif
     registerComponent<InstancedMeshComponent>();
     registerComponent<BundleComponent>();
@@ -65,6 +66,7 @@ EntityRegistry::EntityRegistry() {
     registerComponent<WaterComponent>();
     registerComponent<WaterExclusionComponent>();
     registerComponent<SkinComponent>();
+    registerComponent<NetworkComponent>();
 }
 
 EntityRegistry::EntityRegistry(EntityPool defaultPool) : EntityRegistry() {
@@ -196,7 +198,6 @@ void EntityRegistry::changeTransformChildren(Entity entity){
                 childTransform->parent = newParent;
                 // Mark for update since hierarchy changed
                 childTransform->needUpdate = true;
-                childTransform->needUpdateChildVisibility = true;
             }
         }
     }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "LuaBinding.h"
+#include "LuaDebugger.h"
 
 #include <set>
 #include <tuple>
@@ -53,6 +54,7 @@
 #endif
 #ifdef DORIAX_PHYSICS_3D
 #include "object/physics/Body3D.h"
+#include "object/physics/Character3D.h"
 #include "object/physics/Joint3D.h"
 #endif
 #include "action/Action.h"
@@ -89,6 +91,7 @@ using namespace doriax;
 
 
 lua_State *LuaBinding::luastate = NULL;
+std::function<std::string(const std::string&)> LuaBinding::scriptPathResolver;
 unsigned int LuaBinding::luaStateGeneration = 0;
 
 // modules the engine itself loads, anything after this is project code
@@ -129,6 +132,10 @@ void LuaBinding::createLuaState(){
     registerHelpersFunctions(luastate);
 
     collectLoadedModuleNames(luastate, baselineLuaModules);
+
+    #ifdef DORIAX_EDITOR
+    LuaDebugger::attach(luastate);
+    #endif
 }
 
 lua_State* LuaBinding::getLuaState(){
@@ -279,6 +286,7 @@ int LuaBinding::luaRegisterEventImpl(lua_State* L, int eventIndex, int selfIndex
     lua_pushcclosure(L,
         [](lua_State* Linner) -> int {
             int nargs = lua_gettop(Linner);
+            luaL_checkstack(Linner, nargs + 3, "too many event arguments");
 
             lua_pushvalue(Linner, lua_upvalueindex(1)); // method
             lua_pushvalue(Linner, lua_upvalueindex(2)); // self
@@ -364,6 +372,10 @@ int LuaBinding::luaRegisterEngineEvent(lua_State* L) {
 }
 
 // Note it can be done in the same way with Sol2: https://github.com/ThePhD/sol2/issues/692
+void LuaBinding::setScriptPathResolver(std::function<std::string(const std::string&)> resolver) {
+    scriptPathResolver = std::move(resolver);
+}
+
 int LuaBinding::setLuaPath(const char* path) {
 
     lua_State *L = luastate;
@@ -440,6 +452,10 @@ int LuaBinding::handleLuaError(lua_State* L) {
     if (strstr(msg, "stack traceback:") != NULL)
         return 1;  /* a nested handler already added one */
 
+    #ifdef DORIAX_EDITOR
+    LuaDebugger::onError(L, msg);
+    #endif
+
     luaL_traceback(L, L, msg, 1);  /* append a standard traceback */
     return 1;  /* return the traceback */
 }
@@ -462,24 +478,37 @@ void LuaBinding::init(){
     }
 
     //int luaL_dofile (lua_State *L, const char *filename);
-    if (luaL_loadbuffer(L,(const char*)filedata.getMemPtr(),filedata.length(), luafile.c_str()) == 0){
-        if(pcallWithTraceback(L, 0, LUA_MULTRET) != 0){
-            Log::error("Lua Error: %s", getLuaStackErrorString(L, -1).c_str());
-            lua_pop(L, 1);
-            lua_close(L);
-        }
-    }else{
+    if (luaL_loadbuffer(L,(const char*)filedata.getMemPtr(),filedata.length(), luafile.c_str()) != 0 ||
+        pcallWithTraceback(L, 0, LUA_MULTRET) != 0){
         Log::error("Lua Error: %s", getLuaStackErrorString(L, -1).c_str());
         lua_pop(L, 1);
-        lua_close(L);
     }
 
+}
+
+// print() goes to Log, stdout is not visible on every platform
+static int luaPrint(lua_State* L){
+    // Lua buffer: a __tostring error jumps out past C++ destructors
+    const int count = lua_gettop(L);
+    luaL_Buffer line;
+    luaL_buffinit(L, &line);
+    for (int i = 1; i <= count; i++){
+        if (i > 1) luaL_addchar(&line, '\t');
+        luaL_tolstring(L, i, nullptr);
+        luaL_addvalue(&line);
+    }
+    luaL_pushresult(&line);
+    Log::print("%s", lua_tostring(L, -1));
+    return 0;
 }
 
 void LuaBinding::registerClasses(lua_State *L){
 #ifndef DISABLE_LUA_BINDINGS
     // luaL_openlibs() open all libraries: base, string, io, os, package, table, debug
     luaL_openlibs(L);
+
+    lua_pushcfunction(L, luaPrint);
+    lua_setglobal(L, "print");
 
     registerCoreClasses(L);
     registerObjectClasses(L);
@@ -606,6 +635,7 @@ bool LuaBinding::pushEntityHandleByType(lua_State* L, doriax::Scene* scene, dori
 #endif
 #ifdef DORIAX_PHYSICS_3D
     DISPATCH_TYPE(Body3D, "body3d");
+    DISPATCH_TYPE(Character3D, "character3d");
     DISPATCH_TYPE(Joint3D, "joint3d");
 #endif
     DISPATCH_TYPE(Action, "action");
@@ -714,7 +744,11 @@ void LuaBinding::initializeLuaScripts(Scene* scene) {
         const std::string path = entry->path;
         const std::string className = entry->className;
 
-        std::string luaFile = std::string("lua://") + path;
+        // a tool may keep a script elsewhere than the Lua directory
+        std::string luaFile = scriptPathResolver ? scriptPathResolver(path) : std::string();
+        if (luaFile.empty()) {
+            luaFile = std::string("lua://") + path;
+        }
         Data filedata;
         if (filedata.open(luaFile.c_str()) != FileErrors::FILEDATA_OK) {
             Log::error("Lua script file not found: %s", path.c_str());

@@ -48,6 +48,7 @@
 #endif
 #ifdef DORIAX_PHYSICS_3D
 #include "Body3D.h"
+#include "Character3D.h"
 #include "Joint3D.h"
 #include "Contact3D.h"
 #include "CollideShapeResult3D.h"
@@ -121,6 +122,28 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addVariable("DISCRETE", Body3DMotionQuality::DISCRETE)
         .addVariable("LINEAR_CAST", Body3DMotionQuality::LINEAR_CAST)
         .endNamespace();
+
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("Shape3DBuildQuality")
+        .addVariable("FAVOR_RUNTIME_PERFORMANCE", Shape3DBuildQuality::FAVOR_RUNTIME_PERFORMANCE)
+        .addVariable("FAVOR_BUILD_SPEED", Shape3DBuildQuality::FAVOR_BUILD_SPEED)
+        .endNamespace();
+
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("Joint3DMotorState")
+        .addVariable("OFF", Joint3DMotorState::OFF)
+        .addVariable("VELOCITY", Joint3DMotorState::VELOCITY)
+        .addVariable("POSITION", Joint3DMotorState::POSITION)
+        .addVariable("POSITION_AND_VELOCITY", Joint3DMotorState::POSITION_AND_VELOCITY)
+        .endNamespace();
+
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("Character3DGroundState")
+        .addVariable("ON_GROUND", Character3DGroundState::ON_GROUND)
+        .addVariable("ON_STEEP_GROUND", Character3DGroundState::ON_STEEP_GROUND)
+        .addVariable("NOT_SUPPORTED", Character3DGroundState::NOT_SUPPORTED)
+        .addVariable("IN_AIR", Character3DGroundState::IN_AIR)
+        .endNamespace();
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
@@ -175,6 +198,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("linearStart", &Fog::getLinearStart, &Fog::setLinearStart)
         .addProperty("linearEnd", &Fog::getLinearEnd, &Fog::setLinearEnd)
         .addFunction("setLinearStartEnd", &Fog::setLinearStartEnd)
+        .addProperty("skyBlend", &Fog::getSkyBlend, &Fog::setSkyBlend)
         .addFunction("getFogComponent", &Fog::getComponent<FogComponent>)
         .endClass();
 
@@ -197,7 +221,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const float, const float, const float, const float>(&SkyBox::setColor))
         .addProperty("alpha", &SkyBox::getAlpha, &SkyBox::setAlpha)
         .addProperty("rotation", &SkyBox::getRotation, &SkyBox::setRotation)
-        .addProperty("customShader", &SkyBox::getCustomShader, &SkyBox::setCustomShader)
+        .addProperty("shader", &SkyBox::getShader, &SkyBox::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&SkyBox::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&SkyBox::setShaderUniform),
@@ -205,6 +229,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&SkyBox::setShaderUniform))
         .addFunction("getShaderUniform", &SkyBox::getShaderUniform)
         .addFunction("removeShaderUniform", &SkyBox::removeShaderUniform)
+        .addFunction("setShaderTexture", &SkyBox::setShaderTexture)
+        .addFunction("getShaderTexture", &SkyBox::getShaderTexture)
         .addFunction("getSkyComponent", &SkyBox::getComponent<SkyComponent>)
         .endClass();
 
@@ -234,7 +260,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("setScale", (void(Object::*)(const float))&Object::setScale)
         .addFunction("getWorldScale", &Object::getWorldScale)
         .addProperty("visible", &Object::isVisible, &Object::setVisible)
-        .addFunction("setVisibleOnly", &Object::setVisibleOnly)
+        .addProperty("visibleInHierarchy", &Object::isVisibleInHierarchy)
         .addFunction("setBillboard", (void(Object::*)(bool, bool, bool))&Object::setBillboard)
         .addProperty("billboard", &Object::isBillboard, (void(Object::*)(bool))&Object::setBillboard)
         .addProperty("billboardRotation", &Object::getBillboardRotation, (void(Object::*)(Quaternion))&Object::setBillboardRotation)
@@ -252,6 +278,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
 #ifdef DORIAX_PHYSICS_3D
         .addFunction("getBody3D", &Object::getBody3D)
         .addFunction("removeBody3D", &Object::removeBody3D)
+        .addFunction("getCharacter3D", &Object::getCharacter3D)
+        .addFunction("removeCharacter3D", &Object::removeCharacter3D)
 #endif
         .addFunction("getRay", &Object::getRay)
         .addFunction("getTransform", &Object::getComponent<Transform>)
@@ -307,6 +335,13 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("depthTest", &Camera::isDepthTest, &Camera::setDepthTest)
         .addFunction("screenToRay", &Camera::screenToRay)
         .addFunction("getDistanceFromTarget", &Camera::getDistanceFromTarget)
+        .addFunction("setShaderParameter",
+            luabridge::overload<const std::string&, const std::string&, const Vector4&>(&Camera::setShaderParameter),
+            luabridge::overload<const std::string&, const std::string&, const Vector3&>(&Camera::setShaderParameter),
+            luabridge::overload<const std::string&, const std::string&, const Vector2&>(&Camera::setShaderParameter),
+            luabridge::overload<const std::string&, const std::string&, float>(&Camera::setShaderParameter))
+        .addFunction("getShaderParameter", &Camera::getShaderParameter)
+        .addFunction("clearShaderParameter", &Camera::clearShaderParameter)
         .addFunction("updateCamera", &Camera::updateCamera)
         .addFunction("getCameraComponent", &Camera::getComponent<CameraComponent>)
         .endClass();
@@ -337,6 +372,10 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("clearSpotMask", &Light::clearSpotMask)
         .addProperty("shadows", &Light::isShadows, &Light::setShadows)
         .addFunction("setShadows", &Light::setShadows)
+        .addProperty("bias", &Light::getBias, &Light::setBias)
+        .addFunction("setBias", &Light::setBias)
+        .addProperty("shadowMapSize", &Light::getShadowMapSize, &Light::setShadowMapSize)
+        .addFunction("setShadowMapSize", &Light::setShadowMapSize)
         .addFunction("setShadowCameraNearFar", &Light::setShadowCameraNearFar)
         .addProperty("cameraNear", &Light::getCameraNear, &Light::setCameraNear)
         .addFunction("setCameraNear", &Light::setCameraNear)
@@ -345,6 +384,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("automaticShadowCamera", &Light::isAutomaticShadowCamera, &Light::setAutomaticShadowCamera)
         .addProperty("numCascades", &Light::getNumCascades, &Light::setNumCascades)
         .addFunction("setNumCascades", &Light::setNumCascades)
+        .addProperty("cascadeBlend", &Light::isCascadeBlend, &Light::setCascadeBlend)
         .addFunction("getLightComponent", &Light::getComponent<LightComponent>)
         .endClass();
 
@@ -466,8 +506,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("buoyancyDepth", &Water::getBuoyancyDepth, &Water::setBuoyancyDepth)
         .addProperty("wakeArea", &Water::getWakeArea, &Water::setWakeArea)
         .addProperty("wakeFade", &Water::getWakeFade, &Water::setWakeFade)
-        .addProperty("customShader", &Water::getCustomShader, &Water::setCustomShader)
-        .addProperty("customUnderwaterShader", &Water::getCustomUnderwaterShader, &Water::setCustomUnderwaterShader)
+        .addProperty("shader", &Water::getShader, &Water::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Water::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Water::setShaderUniform),
@@ -475,6 +514,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Water::setShaderUniform))
         .addFunction("getShaderUniform", &Water::getShaderUniform)
         .addFunction("removeShaderUniform", &Water::removeShaderUniform)
+        .addFunction("setShaderTexture", &Water::setShaderTexture)
+        .addFunction("getShaderTexture", &Water::getShaderTexture)
         .addFunction("getHeight", &Water::getHeight)
         .addFunction("getNormal", &Water::getNormal)
         .addFunction("getWaterComponent", &Water::getComponent<WaterComponent>)
@@ -558,15 +599,30 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("shadowsBillboard", &Mesh::isShadowsBillboard, &Mesh::setShadowsBillboard)
         .addProperty("transparent", &Mesh::isTransparent, &Mesh::setTransparent)
         .addProperty("autoTransparency", &Mesh::isAutoTransparency, &Mesh::setAutoTransparency)
-        .addProperty("customShader", &Mesh::getCustomShader, &Mesh::setCustomShader)
-        .addProperty("customDepthShader", &Mesh::getCustomDepthShader, &Mesh::setCustomDepthShader)
+        .addProperty("shader", (std::string(Mesh::*)()const)&Mesh::getShader, (void(Mesh::*)(const std::string&))&Mesh::setShader)
+        .addFunction("setShader",
+            luabridge::overload<const std::string&>(&Mesh::setShader),
+            luabridge::overload<unsigned int, const std::string&>(&Mesh::setShader))
+        .addFunction("getShader",
+            luabridge::overload<>(&Mesh::getShader),
+            luabridge::overload<unsigned int>(&Mesh::getShader))
+        .addProperty("vertexOffsetMax", &Mesh::getVertexOffsetMax, &Mesh::setVertexOffsetMax)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Mesh::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Mesh::setShaderUniform),
             luabridge::overload<const std::string&, const Vector2&>(&Mesh::setShaderUniform),
-            luabridge::overload<const std::string&, float>(&Mesh::setShaderUniform))
-        .addFunction("getShaderUniform", &Mesh::getShaderUniform)
+            luabridge::overload<const std::string&, float>(&Mesh::setShaderUniform),
+            luabridge::overload<unsigned int, const std::string&, const Vector4&>(&Mesh::setShaderUniform))
+        .addFunction("getShaderUniform",
+            luabridge::overload<const std::string&>(&Mesh::getShaderUniform),
+            luabridge::overload<unsigned int, const std::string&>(&Mesh::getShaderUniform))
         .addFunction("removeShaderUniform", &Mesh::removeShaderUniform)
+        .addFunction("setShaderTexture",
+            luabridge::overload<const std::string&, const Texture&>(&Mesh::setShaderTexture),
+            luabridge::overload<unsigned int, const std::string&, const Texture&>(&Mesh::setShaderTexture))
+        .addFunction("getShaderTexture",
+            luabridge::overload<const std::string&>(&Mesh::getShaderTexture),
+            luabridge::overload<unsigned int, const std::string&>(&Mesh::getShaderTexture))
         .addFunction("setAsMirror",
             luabridge::overload<>(&Mesh::setAsMirror),
             luabridge::overload<Vector3>(&Mesh::setAsMirror))
@@ -603,6 +659,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("removeInstance", &Mesh::removeInstance)
         .addFunction("isInstanceVisible", &Mesh::isInstanceVisible)
         .addFunction("setInstanceVisible", &Mesh::setInstanceVisible)
+        .addFunction("getInstanceCustom", &Mesh::getInstanceCustom)
+        .addFunction("setInstanceCustom", &Mesh::setInstanceCustom)
         .addFunction("updateInstances", &Mesh::updateInstances)
         .addFunction("getNumInstances", &Mesh::getNumInstances)
         .addFunction("clearInstances", &Mesh::clearInstances)
@@ -820,7 +878,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<Framebuffer*>(&Points::setTexture))
         .addProperty("transparent", &Points::isTransparent, &Points::setTransparent)
         .addProperty("autoTransparency", &Points::isAutoTransparency, &Points::setAutoTransparency)
-        .addProperty("customShader", &Points::getCustomShader, &Points::setCustomShader)
+        .addProperty("shader", &Points::getShader, &Points::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Points::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Points::setShaderUniform),
@@ -828,6 +886,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Points::setShaderUniform))
         .addFunction("getShaderUniform", &Points::getShaderUniform)
         .addFunction("removeShaderUniform", &Points::removeShaderUniform)
+        .addFunction("setShaderTexture", &Points::setShaderTexture)
+        .addFunction("getShaderTexture", &Points::getShaderTexture)
         .addFunction("getPointsComponent", &Points::getComponent<PointsComponent>)
         .endClass();
 
@@ -853,7 +913,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("updateLines", &Lines::updateLines)
         .addFunction("getNumLines", &Lines::getNumLines)
         .addFunction("clearLines", &Lines::clearLines)
-        .addProperty("customShader", &Lines::getCustomShader, &Lines::setCustomShader)
+        .addProperty("shader", &Lines::getShader, &Lines::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Lines::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Lines::setShaderUniform),
@@ -861,6 +921,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Lines::setShaderUniform))
         .addFunction("getShaderUniform", &Lines::getShaderUniform)
         .addFunction("removeShaderUniform", &Lines::removeShaderUniform)
+        .addFunction("setShaderTexture", &Lines::setShaderTexture)
+        .addFunction("getShaderTexture", &Lines::getShaderTexture)
         .addFunction("getLinesComponent", &Lines::getComponent<LinesComponent>)
         .endClass();
 
@@ -893,6 +955,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<int, int, int, bool>(&Sprite::startAnimation),
             luabridge::overload<const std::string&, int, bool>(&Sprite::startAnimation))
         .addFunction("pauseAnimation", &Sprite::pauseAnimation)
+        .addFunction("resumeAnimation", &Sprite::resumeAnimation)
         .addFunction("stopAnimation", &Sprite::stopAnimation)
         .addFunction("getSpriteComponent", &Sprite::getComponent<SpriteComponent>)
         .endClass();
@@ -959,7 +1022,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("flipY", &Polygon::isFlipY, &Polygon::setFlipY)
         .addFunction("getAABB", &Polygon::getAABB)
         .addFunction("getWorldAABB", &Polygon::getWorldAABB)
-        .addProperty("customShader", &Polygon::getCustomShader, &Polygon::setCustomShader)
+        .addProperty("shader", &Polygon::getShader, &Polygon::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Polygon::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Polygon::setShaderUniform),
@@ -967,6 +1030,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Polygon::setShaderUniform))
         .addFunction("getShaderUniform", &Polygon::getShaderUniform)
         .addFunction("removeShaderUniform", &Polygon::removeShaderUniform)
+        .addFunction("setShaderTexture", &Polygon::setShaderTexture)
+        .addFunction("getShaderTexture", &Polygon::getShaderTexture)
         .addFunction("getPolygonComponent", &Polygon::getComponent<PolygonComponent>)
         .addFunction("getUIComponent", &Polygon::getComponent<UIComponent>)
         .endClass();
@@ -1001,7 +1066,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("getCharPosition", &Text::getCharPosition)
         .addFunction("getCharWidth", &Text::getCharWidth)
         .addProperty("flipY", &Text::isFlipY, &Text::setFlipY)
-        .addProperty("customShader", &Text::getCustomShader, &Text::setCustomShader)
+        .addProperty("shader", &Text::getShader, &Text::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Text::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Text::setShaderUniform),
@@ -1009,6 +1074,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Text::setShaderUniform))
         .addFunction("getShaderUniform", &Text::getShaderUniform)
         .addFunction("removeShaderUniform", &Text::removeShaderUniform)
+        .addFunction("setShaderTexture", &Text::setShaderTexture)
+        .addFunction("getShaderTexture", &Text::getShaderTexture)
         .addProperty("pivotBaseline", &Text::isPivotBaseline, &Text::setPivotBaseline)
         .addProperty("pivotCentered", &Text::isPivotCentered, &Text::setPivotCentered)
         .addFunction("getAABB", &Text::getAABB)
@@ -1041,7 +1108,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("getAABB", &Image::getAABB)
         .addFunction("getWorldAABB", &Image::getWorldAABB)
         .addFunction("getUIComponent", &Image::getComponent<UIComponent>)
-        .addProperty("customShader", &Image::getCustomShader, &Image::setCustomShader)
+        .addProperty("shader", &Image::getShader, &Image::setShader)
         .addFunction("setShaderUniform",
             luabridge::overload<const std::string&, const Vector4&>(&Image::setShaderUniform),
             luabridge::overload<const std::string&, const Vector3&>(&Image::setShaderUniform),
@@ -1049,6 +1116,8 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const std::string&, float>(&Image::setShaderUniform))
         .addFunction("getShaderUniform", &Image::getShaderUniform)
         .addFunction("removeShaderUniform", &Image::removeShaderUniform)
+        .addFunction("setShaderTexture", &Image::setShaderTexture)
+        .addFunction("getShaderTexture", &Image::getShaderTexture)
         .addFunction("getImageComponent", &Image::getComponent<ImageComponent>)
         .endClass();
 
@@ -1084,6 +1153,9 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("scalePressed", &Button::getScalePressed, &Button::setScalePressed)
         .addProperty("transitionTime", &Button::getTransitionTime, &Button::setTransitionTime)
         .addProperty("disabled", &Button::getDisabled, &Button::setDisabled)
+        .addProperty("focusable", &Button::isFocusable, &Button::setFocusable)
+        .addFunction("setFocus", &Button::setFocus)
+        .addFunction("isFocused", &Button::isFocused)
         .addFunction("getButtonComponent", &Button::getComponent<ButtonComponent>)
         .endClass();
 
@@ -1255,6 +1327,7 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("createCapsuleShape", &Body2D::createCapsuleShape)
         .addFunction("createSegmentShape", &Body2D::createSegmentShape)
         .addFunction("createChainShape", &Body2D::createChainShape)
+        .addFunction("createTilemapShape", &Body2D::createTilemapShape)
         .addFunction("removeAllShapes", &Body2D::removeAllShapes)
         .addFunction("getBodyContacts", &Body2D::getBodyContacts)
         .addFunction("getShapeContacts", &Body2D::getShapeContacts)
@@ -1281,6 +1354,20 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("getShapeRestitution", 
             luabridge::overload<>(&Body2D::getShapeRestitution),
             luabridge::overload<size_t>(&Body2D::getShapeRestitution))
+        .addProperty("shapeRollingResistance", (float(Body2D::*)()const)&Body2D::getShapeRollingResistance, (void(Body2D::*)(float))&Body2D::setShapeRollingResistance)
+        .addFunction("setShapeRollingResistance", 
+            luabridge::overload<float>(&Body2D::setShapeRollingResistance),
+            luabridge::overload<size_t, float>(&Body2D::setShapeRollingResistance))
+        .addFunction("getShapeRollingResistance", 
+            luabridge::overload<>(&Body2D::getShapeRollingResistance),
+            luabridge::overload<size_t>(&Body2D::getShapeRollingResistance))
+        .addProperty("shapeTangentSpeed", (float(Body2D::*)()const)&Body2D::getShapeTangentSpeed, (void(Body2D::*)(float))&Body2D::setShapeTangentSpeed)
+        .addFunction("setShapeTangentSpeed", 
+            luabridge::overload<float>(&Body2D::setShapeTangentSpeed),
+            luabridge::overload<size_t, float>(&Body2D::setShapeTangentSpeed))
+        .addFunction("getShapeTangentSpeed", 
+            luabridge::overload<>(&Body2D::getShapeTangentSpeed),
+            luabridge::overload<size_t>(&Body2D::getShapeTangentSpeed))
         .addProperty("shapeSensor", (bool(Body2D::*)()const)&Body2D::isShapeSensor, (void(Body2D::*)(bool))&Body2D::setShapeSensor)
         .addFunction("setShapeSensor", 
             luabridge::overload<bool>(&Body2D::setShapeSensor),
@@ -1325,6 +1412,9 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addProperty("enableSleep", &Body2D::isEnableSleep, &Body2D::setEnableSleep)
         .addProperty("awake", &Body2D::isAwake, &Body2D::setAwake)
         .addProperty("fixedRotation", &Body2D::isFixedRotation, &Body2D::setFixedRotation)
+        .addFunction("setMotionLocks", &Body2D::setMotionLocks)
+        .addProperty("linearXLocked", &Body2D::isLinearXLocked)
+        .addProperty("linearYLocked", &Body2D::isLinearYLocked)
         .addProperty("bullet", &Body2D::isBullet, &Body2D::setBullet)
         .addProperty("type", &Body2D::getType, &Body2D::setType)
         .addProperty("enabled", &Body2D::isEnabled, &Body2D::setEnabled)
@@ -1411,9 +1501,20 @@ void LuaBinding::registerObjectClasses(lua_State *L){
 
 #ifdef DORIAX_PHYSICS_3D
     luabridge::getGlobalNamespace(L)
-        .deriveClass<Body3D, EntityHandle>("Body3D")
+        .deriveClass<Collider3D, EntityHandle>("Collider3D")
         .addConstructor <void (Scene*, Entity)> ()
-        .addFunction("getAttachedObject", &Body3D::getAttachedObject)
+        .addFunction("getAttachedObject", &Collider3D::getAttachedObject)
+        .addFunction("isBody3D", &Collider3D::isBody3D)
+        .addFunction("isCharacter3D", &Collider3D::isCharacter3D)
+        .addFunction("getBody3D", &Collider3D::getBody3D)
+        .addFunction("getCharacter3D", &Collider3D::getCharacter3D)
+        .addProperty("position", &Collider3D::getPosition)
+        .addProperty("linearVelocity", &Collider3D::getLinearVelocity)
+        .endClass();
+
+    luabridge::getGlobalNamespace(L)
+        .deriveClass<Body3D, Collider3D>("Body3D")
+        .addConstructor <void (Scene*, Entity)> ()
         .addFunction("load", &Body3D::load)
         .addFunction("createBoxShape", 
             luabridge::overload<float, float, float>(&Body3D::createBoxShape),
@@ -1450,6 +1551,10 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("getShapeDensity", 
             luabridge::overload<>(&Body3D::getShapeDensity),
             luabridge::overload<size_t>(&Body3D::getShapeDensity))
+        .addFunction("setShapeBitsPerSample", &Body3D::setShapeBitsPerSample)
+        .addFunction("getShapeBitsPerSample", &Body3D::getShapeBitsPerSample)
+        .addFunction("setShapeBuildQuality", &Body3D::setShapeBuildQuality)
+        .addFunction("getShapeBuildQuality", &Body3D::getShapeBuildQuality)
         .addProperty("type", &Body3D::getType, &Body3D::setType)
         .addProperty("motionQuality", &Body3D::getMotionQuality, &Body3D::setMotionQuality)
         .addFunction("canBeKinematicOrDynamic", &Body3D::canBeKinematicOrDynamic)
@@ -1493,8 +1598,48 @@ void LuaBinding::registerObjectClasses(lua_State *L){
             luabridge::overload<const Vector3&, const Vector3&>(&Body3D::applyImpulse))
         .addFunction("applyAngularImpulse", &Body3D::applyAngularImpulse)
         .addFunction("applyBuoyancyImpulse", &Body3D::applyBuoyancyImpulse)
+        .addFunction("getSubmergedVolume", &Body3D::getSubmergedVolume)
         .addFunction("getCenterOfMassPosition", &Body3D::getCenterOfMassPosition)
         .addFunction("getBody3DComponent", &Body3D::getComponent<Body3DComponent>)
+        .endClass();
+
+    luabridge::getGlobalNamespace(L)
+        .beginClass<SubmergedVolume3D>("SubmergedVolume3D")
+        .addProperty("totalVolume", &SubmergedVolume3D::totalVolume)
+        .addProperty("submergedVolume", &SubmergedVolume3D::submergedVolume)
+        .addProperty("fraction", &SubmergedVolume3D::fraction)
+        .addProperty("centerOfBuoyancy", &SubmergedVolume3D::centerOfBuoyancy)
+        .endClass();
+
+    luabridge::getGlobalNamespace(L)
+        .deriveClass<Character3D, Collider3D>("Character3D")
+        .addConstructor <void (Scene*, Entity)> ()
+        .addFunction("load", &Character3D::load)
+        .addProperty("moveVelocity", &Character3D::getMoveVelocity, &Character3D::setMoveVelocity)
+        .addFunction("jump", &Character3D::jump)
+        .addProperty("linearVelocity", &Character3D::getLinearVelocity, &Character3D::setLinearVelocity)
+        .addProperty("position", &Character3D::getPosition, &Character3D::setPosition)
+        .addFunction("getGroundState", &Character3D::getGroundState)
+        .addFunction("isOnGround", &Character3D::isOnGround)
+        .addFunction("isSupported", &Character3D::isSupported)
+        .addFunction("getGroundPosition", &Character3D::getGroundPosition)
+        .addFunction("getGroundNormal", &Character3D::getGroundNormal)
+        .addFunction("getGroundVelocity", &Character3D::getGroundVelocity)
+        .addFunction("getGroundEntity", &Character3D::getGroundEntity)
+        .addFunction("isSlopeTooSteep", &Character3D::isSlopeTooSteep)
+        .addFunction("setShape", &Character3D::setShape)
+        .addFunction("getHeight", &Character3D::getHeight)
+        .addFunction("getRadius", &Character3D::getRadius)
+        .addProperty("maxSlopeAngle", &Character3D::getMaxSlopeAngle, &Character3D::setMaxSlopeAngle)
+        .addProperty("supportAngle", &Character3D::getSupportAngle, &Character3D::setSupportAngle)
+        .addProperty("stepUp", &Character3D::getStepUp, &Character3D::setStepUp)
+        .addProperty("stepDown", &Character3D::getStepDown, &Character3D::setStepDown)
+        .addProperty("mass", &Character3D::getMass, &Character3D::setMass)
+        .addProperty("maxStrength", &Character3D::getMaxStrength, &Character3D::setMaxStrength)
+        .addProperty("gravityFactor", &Character3D::getGravityFactor, &Character3D::setGravityFactor)
+        .addProperty("airControl", &Character3D::getAirControl, &Character3D::setAirControl)
+        .addProperty("kinematic", &Character3D::isKinematic, &Character3D::setKinematic)
+        .addFunction("getCharacter3DComponent", [] (Character3D* self) -> Character3DComponent& { return self->getComponent<Character3DComponent>(); })
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -1515,6 +1660,13 @@ void LuaBinding::registerObjectClasses(lua_State *L){
         .addFunction("setRackAndPinionJoint", &Joint3D::setRackAndPinionJoint)
         .addFunction("setPulleyJoint", &Joint3D::setPulleyJoint)
         .addFunction("getType", &Joint3D::getType)
+        .addProperty("motorState", &Joint3D::getMotorState, &Joint3D::setMotorState)
+        .addProperty("motorTargetVelocity", &Joint3D::getMotorTargetVelocity, &Joint3D::setMotorTargetVelocity)
+        .addProperty("motorTargetPosition", &Joint3D::getMotorTargetPosition, &Joint3D::setMotorTargetPosition)
+        .addProperty("motorFrequency", &Joint3D::getMotorFrequency, &Joint3D::setMotorFrequency)
+        .addProperty("motorDamping", &Joint3D::getMotorDamping, &Joint3D::setMotorDamping)
+        .addProperty("motorMaxForce", &Joint3D::getMotorMaxForce, &Joint3D::setMotorMaxForce)
+        .addFunction("getCurrentPosition", &Joint3D::getCurrentPosition)
         .addFunction("getJoint3DComponent", [] (Joint3D* self) -> Joint3DComponent& { return self->getComponent<Joint3DComponent>(); })
         .endClass();
 

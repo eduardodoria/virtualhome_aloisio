@@ -38,6 +38,8 @@
 
 // local reflection probes the SSR composite rebuilds per view (composite.frag)
 #define SSR_PROBE_SLOTS 4
+// half-size levels of the bloom chain at most; the smallest stays about 8 pixels high
+#define BLOOM_MAX_LEVELS 8
 
 namespace doriax{
 	// mirrored by the u_fs_lighting block of mesh.frag and water.frag
@@ -51,7 +53,8 @@ namespace doriax{
 		Vector4 cameraDir; // xyz = camera backward axis, w = 3D shadow PCF tap radius
 		Vector4 globalIllum; //global illumination
 		Vector4 envColor; //environment color.rgb (linear) and environment rotation.w (radians)
-		Vector4 viewportInfo; //1.0/viewportSize.xy in .xy (used by USE_SSAO)
+		Vector4 viewportInfo; //1.0/viewportSize.xy in .xy (used by USE_GTAO)
+		Vector4 viewportOrigin; //where the color pass starts in gl_FragCoord.xy (used by USE_GTAO)
 	} fs_lighting_t;
 
 	typedef struct fs_lighting2d_t {
@@ -76,9 +79,15 @@ namespace doriax{
 	} fs_reflection_probe_t;
 
 	typedef struct fs_probe_filter_t {
-		Vector4 params; // x = roughness, y = cube face, z = samples (taps per side when downsampling), w = 1 to downsample
+		Vector4 params; // x = roughness, y = cube face, z = samples (taps per side when downsampling), w = 1 to downsample, 2 for irradiance
 		Vector4 source; // x = destination level size, y = source base size, z = source mip count
 	} fs_probe_filter_t;
+
+	typedef struct fs_sky_t {
+		Vector4 color;        // sRGB
+		Vector4 sunDirection; // toward the strongest directional light, in the sky's space; w = 1 with one
+		Vector4 sunColor;     // its color times intensity, linear
+	} fs_sky_t;
 
 	typedef struct vs_shadow2d_t {
 		Vector4 lightPos_range; // xy = light world pos, w = range
@@ -88,54 +97,56 @@ namespace doriax{
 	typedef struct fs_fog_t {
 		Vector4 color_type;
 		Vector4 density_start_end;
+		Vector4 eye;              // of the pass; w = 1 for a perspective one
+		Vector4 forward_skyBlend; // where the pass looks, and how much the fog takes the sky's color
+		Vector4 skyEnvironment;   // the sky's tint and rotation, as its lighting maps are read
 	} fs_fog_t;
 
-	// u_fs_shadow_projection, and u_vs_shadows in shader forks that predate it
-	typedef struct shadow_projection_t {
+	// all shadows of the frame, point lights last
+	typedef struct fs_shadows_t {
 	    Matrix4 lightViewProjectionMatrix[MAX_SHADOW_ATLAS_SLOTS];
 	    Vector4 shadowParams[MAX_SHADOW_ATLAS_SLOTS]; // normalBias in .x, splitBlend in .y
-	} shadow_projection_t;
-
-	typedef struct fs_shadows_t {
         Vector4 bias_texSize_nearFar[MAX_SHADOW_ATLAS_SLOTS];
         // xy = atlas origin, zw = atlas scale (directional/spot)
         Vector4 atlasRect[MAX_SHADOW_ATLAS_SLOTS];
-	} fs_shadows_t;
-
-	typedef struct fs_point_shadows_t {
-        Vector4 bias_texSize_nearFar[MAX_POINT_SHADOW_ATLAS_SLOTS];
+        Vector4 pointBias_texSize_nearFar[MAX_POINT_SHADOW_ATLAS_SLOTS];
         // xy = atlas origin, zw = atlas scale (point cube faces)
-        Vector4 atlasRect[MAX_POINT_SHADOW_ATLAS_SLOTS];
-	} fs_point_shadows_t;
+        Vector4 pointAtlasRect[MAX_POINT_SHADOW_ATLAS_SLOTS];
+	} fs_shadows_t;
 
 	typedef struct vs_depth_t {
 		Matrix4 modelMatrix;
 		Matrix4 lightVPMatrix;
 		Matrix4 mvpMatrix; // lightVPMatrix * modelMatrix
+		Matrix4 normalMatrix; // only when hooks read the normal
 	} vs_depth_t;
 
 	typedef struct vs_gbuffer_t {
 		Matrix4 modelMatrix;
 		Matrix4 viewProjectionMatrix;
 		Matrix4 normalMatrix;       // view-space normal matrix: transpose(inverse(view*model))
+		Matrix4 worldNormalMatrix;  // only when hooks read the normal
 	} vs_gbuffer_t;
 
 	typedef struct fs_gbuffer_material_t {
 		Vector4 params;             // x = roughness, y = metallic, z = IBL source code / 255, w = alpha cutout
 		Vector4 baseColorFactor;
+		Vector4 emissiveFactor;     // for a surface hook, w = 1 when unlit
 	} fs_gbuffer_material_t;
 
-	typedef struct fs_ssao_t {
-		Matrix4 projection;
-		Matrix4 invProjection;
-		Vector4 kernel[SSAO_KERNEL_SIZE];
-		Vector4 params;     // radius.x, bias.y, intensity.z
-		Vector4 noiseScale; // screenSize/noiseSize in .xy
-	} fs_ssao_t;
+	typedef struct fs_gtao_t {
+		Vector4 params;      // radius, thin occluders, texels per unit at 1, texel y/x in view
+		Vector4 screen;      // xy = 1 / depth size, zw = depth texels per AO texel
+		Vector4 ndcToView;   // view xy = (ndc * xy + zw) * distance
+		Vector4 depthParams; // view z from ndc depth
+		Vector4 flags;       // x = G-buffer normal, y = orthographic
+	} fs_gtao_t;
 
-	typedef struct fs_ssao_blur_t {
-		Vector4 texelSize; // 1.0/textureSize in .xy
-	} fs_ssao_blur_t;
+	typedef struct fs_gtao_blur_t {
+		Vector4 texelSize; // 1.0/textureSize in .xy, intensity in .z
+		Vector4 depthParams; // view z from ndc depth
+		Vector4 screen;      // as fs_gtao_t
+	} fs_gtao_blur_t;
 
 	typedef struct fs_ssr_t {
 		Matrix4 projection;
@@ -161,6 +172,19 @@ namespace doriax{
 	typedef struct fs_blit_t {
 		Vector4 params; // x = flip source Y on sample (GL swapchain destination), yzw unused
 	} fs_blit_t;
+
+	typedef struct fs_bloom_down_t {
+		Vector4 params;    // xy = source texel size, z = 1 on the first level
+		Vector4 threshold; // x = threshold, y = knee width
+	} fs_bloom_down_t;
+
+	typedef struct fs_bloom_up_t {
+		Vector4 params; // xy = texel size of the smaller level, z = spread or intensity, w = 1 to add the glow over the scene
+	} fs_bloom_up_t;
+
+	typedef struct fs_tone_mapping_t {
+		Vector4 params; // x = exposure, y = ToneMapping curve
+	} fs_tone_mapping_t;
 
 	typedef struct vs_water_t {
 		Matrix4 modelMatrix;
@@ -311,8 +335,8 @@ namespace doriax{
 		// to false and is never set at runtime, so exported games are unaffected.
 		bool disableFixedResolution = false;
 
-		// editor-only, holds the waves while the scene is stopped or paused
-		bool waterPaused = false;
+		// editor-only, holds water and wind while the scene is stopped or paused
+		bool animationPaused = false;
 
 		static uint32_t pixelsWhite[64];
 		static uint32_t pixelsBlack[64];
@@ -325,6 +349,10 @@ namespace doriax{
 		static TextureRender emptyCubeWhite;
 		static TextureRender emptyNormal;
 		static TextureRender emptyShadowDepth;
+		// 1x1 textures kept for their samplers
+		static TextureRender shaderSamplers[9];
+		// mipmapped copies for trilinear shader textures
+		std::unordered_map<std::string, Texture> shaderLevelTextures;
 
 		static bool emptyTexturesCreated;
 		
@@ -333,10 +361,15 @@ namespace doriax{
 		// every light is directional: meshes load the 'Dlo' shader variant
 		bool onlyDirectionalLights;
 		bool hasFog;
+		bool hasFogSky;
+		float fogSkyBlend;
 		bool hasIBL;
 		bool hasReflectionProbes;
-		// a water samples the scene depth, so meshes need their depth shaders
+		// a water, a mesh or a post-process pass samples the scene depth
 		bool hasWaterDepth;
+		// meshes whose shader files sample the opaque scene
+		std::set<Entity> sceneColorReaders;
+		std::set<Entity> sceneDepthReaders;
 		bool hasMultipleCameras;
 		// extra cameras the last frame drew, to catch the switch back to main only
 		bool lastMultiCameraDraw;
@@ -394,6 +427,15 @@ namespace doriax{
 		fs_probe_filter_t fs_probe_filter;
 		int probeFilterSlotParams;
 
+		// a sky drawn by a shader file lights the scene from a capture of itself, filtered as the probes are
+		FramebufferRender skyCaptureFramebuffer;
+		CameraRender skyCapturePass;
+		std::shared_ptr<TextureRender> skyCaptureIrradiance;
+		std::shared_ptr<TextureRender> skyCapturePrefiltered;
+		std::vector<uint8_t> skyCaptureInputs; // what the sky shader read for the last capture
+		float skyCaptureElapsed;
+		fs_sky_t fs_sky;
+
 		// Each mirror's reflection camera. Kept here so the authored component stays copiable.
 		std::unordered_map<Entity, Entity> mirrorCameras;
 		// Main camera position for the instance distance fade: the colour and depth passes must
@@ -439,7 +481,7 @@ namespace doriax{
 			CameraComponent* camera = nullptr;
 			Transform* cameraTransform = nullptr;
 			std::vector<SpriteBatchItem> items;
-			Submesh* previous = nullptr; // the sprite seen before, to tell when a run starts
+			MeshComponent* previous = nullptr; // the sprite seen before, to tell when a run starts
 			SpriteLayout layout; // of the first sprite, shared by the others
 			std::vector<unsigned char> vertices;
 			std::vector<uint16_t> indices;
@@ -598,31 +640,31 @@ namespace doriax{
 
 		fs_lighting_t fs_lighting;
 		fs_lighting2d_t fs_lighting2d;
-		shadow_projection_t shadowProjection;
 		fs_shadows_t fs_shadows;
-		fs_point_shadows_t fs_point_shadows;
 		fs_fog_t fs_fog;
+		// the camera effect functions see in the pass being drawn
+		ShaderEffectView effectView;
+		ShaderParameterTable viewParameters;
 
-		// SSAO: per-frame fullscreen passes for the main camera. The depth pre-pass
-		// renders camera-space packed depth, then the ssao + blur fullscreen passes
-		// produce an AO texture sampled by lit meshes (USE_SSAO).
-		bool ssaoLoaded;
-		unsigned int ssaoWidth;
-		unsigned int ssaoHeight;
-		Framebuffer ssaoDepthFramebuffer; // color = packed depth, depth = z-test
-		Framebuffer ssaoFramebuffer;      // raw AO
-		Framebuffer ssaoBlurFramebuffer;  // blurred AO (sampled by meshes)
-		CameraRender ssaoPassRender;      // drives the offscreen SSAO passes
-		ObjectRender ssaoRender;          // fullscreen ssao.frag draw
-		ObjectRender ssaoBlurRender;      // fullscreen ssao_blur.frag draw
-		TextureRender ssaoNoiseTexture;
-		std::shared_ptr<ShaderRender> ssaoShader;
-		std::shared_ptr<ShaderRender> ssaoBlurShader;
-		fs_ssao_t fs_ssao; // kernel filled once in loadSSAO; matrices/params per frame
-		fs_ssao_blur_t fs_ssao_blur;
-		int ssaoSlotParams;
-		int ssaoBlurSlotParams;
-		TextureRender* currentSSAOTexture; // AO bound to meshes this camera (or empty white)
+		// GTAO: per-frame fullscreen passes for the main camera. The depth pre-pass
+		// renders camera-space packed depth, then the GTAO + blur fullscreen passes
+		// produce an AO texture sampled by lit meshes (USE_GTAO).
+		bool gtaoLoaded;
+		unsigned int gtaoWidth;
+		unsigned int gtaoHeight;
+		Framebuffer depthPrePassFramebuffer; // color = packed depth, depth = z-test
+		Framebuffer gtaoFramebuffer;      // raw AO, half size when the scene asks
+		Framebuffer gtaoBlurFramebuffer;  // blurred AO (sampled by meshes)
+		CameraRender prePassRender;      // drives the depth pre-pass and GTAO passes
+		ObjectRender gtaoRender;          // fullscreen gtao.frag draw
+		ObjectRender gtaoBlurRender;      // fullscreen gtao_blur.frag draw
+		std::shared_ptr<ShaderRender> gtaoShader;
+		std::shared_ptr<ShaderRender> gtaoBlurShader;
+		fs_gtao_t fs_gtao;
+		fs_gtao_blur_t fs_gtao_blur;
+		int gtaoSlotParams;
+		int gtaoBlurSlotParams;
+		TextureRender* currentGTAOTexture; // AO bound to meshes this camera (or empty white)
 		// packed opaque depth of this camera pass, or null
 		TextureRender* currentSceneDepthTexture;
 		bool depthPrePassRendered;
@@ -633,11 +675,13 @@ namespace doriax{
 		Vector4 currentSceneCopyRect;
 		// the water holding the main camera, which fades the scene copy
 		WaterComponent* currentUnderwater;
+		// the framebuffer a texture can show that the color pass draws into, or null
+		const Framebuffer* currentTarget;
 
-		// engine-written custom uniforms: seconds since startup, sampled once per draw(),
-		// and the size of the target being drawn (shadow slot, SSAO depth or camera color)
-		float frameTime;
+		// size of the target being drawn, read as Engine.resolution
 		Vector2 passResolution;
+		// clock of the effect functions, advanced by update() unless the editor holds the scene
+		double animationTime;
 
 		// SSR: per-frame fullscreen passes for the main camera. The opaque color pass
 		// renders into sceneColorFramebuffer, the ssr pass marches the depth pre-pass
@@ -668,13 +712,14 @@ namespace doriax{
 		std::pair<int, int> compositeOcclusionSlot;               // u_occlusionGBufferTexture binding
 		TextureRender* ssrProbeTextures[SSR_PROBE_SLOTS]; // probes the G-buffer pass gave a slot
 		int ssrProbeCount;
-		bool swapchainRedirect;            // exported builds: the last pass targets the swapchain
+		Framebuffer* swapchainRedirect;    // exported builds: where update sent the frame, presented to the swapchain at the end
 
 		// Fixed game resolution: when enabled on the Engine main scene (Scene
 		// fixedResolution settings), the main camera renders into
 		// fixedResFramebuffer and a fullscreen blit pass upscales it to the
 		// real destination (view rect).
 		bool blitLoaded;
+		bool fixedResolutionActive;        // decided by update for its frame, with its target ready
 		unsigned int fixedResWidth;
 		unsigned int fixedResHeight;
 		Framebuffer fixedResFramebuffer;   // offscreen scene color at the fixed size
@@ -691,11 +736,13 @@ namespace doriax{
 			ObjectRender render;
 			int passIndex;                         // index in the scene chain (disabled passes skipped)
 			uint16_t customId;                     // 0 = built-in passthrough
-			CustomUniformBlock params;             // u_fs_postParams, slot -1 when the fork has none
+			ShaderTextureValues textures;
+			ShaderParameterBlock paramsVS;         // slot -1 when the pass declares none
+			ShaderParameterBlock paramsFS;
 			std::pair<int, int> slotSceneColor;
 			std::pair<int, int> slotDepth;
 			std::pair<int, int> slotGBuffer;
-			std::pair<int, int> slotSSAO;
+			std::pair<int, int> slotGTAO;
 		};
 		bool postProcessLoaded;
 		bool postProcessNeedReload;
@@ -708,16 +755,44 @@ namespace doriax{
 		CameraRender postProcessPassRender;    // drives the offscreen post passes
 		std::vector<PostProcessRuntime> postProcessPasses;
 
+		// Bloom: bright parts blurred down half-size levels and back up, at the head of the post chain
+		bool bloomLoaded;
+		int bloomLevels;
+		unsigned int bloomWidth;               // size of the scene color it reads
+		unsigned int bloomHeight;
+		Framebuffer bloomDownFramebuffer[BLOOM_MAX_LEVELS];
+		Framebuffer bloomUpFramebuffer[BLOOM_MAX_LEVELS]; // the last level has none
+		CameraRender bloomPassRender;
+		ObjectRender bloomDownRender;
+		ObjectRender bloomUpRender;
+		std::shared_ptr<ShaderRender> bloomDownShader;
+		std::shared_ptr<ShaderRender> bloomUpShader;
+		fs_bloom_down_t fs_bloom_down;
+		fs_bloom_up_t fs_bloom_up;
+		int bloomDownSlotParams;
+		int bloomUpSlotParams;
+
+		// exposure and the tone curve, between bloom and the user passes
+		bool toneMappingLoaded;
+		ObjectRender toneMappingRender;
+		std::shared_ptr<ShaderRender> toneMappingShader;
+		fs_tone_mapping_t fs_tone_mapping;
+		int toneMappingSlotParams;
+
 		static void changeLoaded(void* data);
 		static void changeDestroy(void* data);
 		// water can share its entity with a mesh, so it has its own callbacks
 		static void changeWaterLoaded(void* data);
 		static void changeWaterDestroy(void* data);
 
-		static bool samplesCameraTarget(const CameraComponent& camera, const MeshComponent& mesh);
-		static bool samplesCameraTarget(const CameraComponent& camera, const Texture& texture);
+		// with its color shader, or the depth one
+		static bool samplesTarget(const Framebuffer* target, const Submesh& submesh, bool depth = false);
+		static bool samplesTarget(const Framebuffer* target, const Texture& texture);
+		static bool samplesTarget(const Framebuffer* target, const ShaderTextureValues& textures, ShaderRender* shader);
 		bool isRenderingFlipped(const CameraComponent& camera) const;
 		bool isFixedResolutionActive() const;
+		// decides fixed resolution for the frame and prepares its target
+		void updateFixedResolution();
 		void updateSwapchainRedirect();
 		void updateMVP(size_t index, Transform& transform, CameraComponent& camera, Transform& cameraTransform);
 
@@ -739,13 +814,28 @@ namespace doriax{
 		bool loadOccluder2DPass(unsigned int vertexCapacity);
 		void destroyOccluder2DPass();
 		bool loadAndProcessFog();
+		void updateFogSky();
 		void releaseSkyEnvironment(SkyComponent& sky);
 		void updateSkyEnvironment(SkyComponent& sky);
+		// drawn by a shader file, so its lighting comes from a capture
+		bool isSkyCaptured(const SkyComponent& sky) const;
+		// the tint and rotation, in radians, the sky's lighting maps take
+		Vector4 getSkyEnvironment(const SkyComponent& sky) const;
+		void updateSkyParams(const SkyComponent& sky);
+		void captureSky(SkyComponent& sky);
+		// the sky's lighting maps, black until it has them
+		void addSkyEnvironment(ObjectRender& render, ShaderData& shaderData);
+		void addFogSky(ObjectRender& render, Submesh& submesh);
+		void destroySkyCapture();
 		void updateReflectionProbes(double dt);
 		void renderReflectionProbeCapture();
 		void loadProbeFilter();
 		void destroyProbeFilter();
 		void filterReflectionProbes();
+		// prefilters a captured cube into the GGX levels, and the irradiance map when given
+		bool filterEnvironment(TextureRender& capture, int captureSize, ColorFormat format, TextureRender& prefiltered, TextureRender* irradiance);
+		// the cube face camera of a capture at position
+		void setCaptureCamera(CameraComponent& camera, Transform& transform, const Vector3& position, int face, float nearClip, float farClip);
 		void releaseReflectionProbeMaps(ReflectionProbeRuntime& runtime);
 		void destroyReflectionProbe(Entity entity, ReflectionProbeComponent& probe);
 		bool selectReflectionProbe(const Vector3& worldPosition, fs_reflection_probe_t& params, TextureRender*& texture);
@@ -761,16 +851,19 @@ namespace doriax{
 		Matrix4 getStableDirLightProjection(const Matrix4& lightView, const Matrix4& cameraView, float fov, float ratio, float sliceNear, float sliceFar, float extension);
 		int getShadowReceiverPlanes(const CameraComponent& camera, const LightComponent& light, int cascade, Plane* planes);
 		bool checkPBRFrabebufferUpdate(Material& material);
-		bool checkPBRTextures(Material& material, bool receiveLights);
 		bool loadPBRTextures(Material& material, ShaderData& shaderData, ObjectRender& render, bool receiveLights);
 		void loadShadowTextures(ShaderData& shaderData, ObjectRender& render, bool receiveLights, bool receiveShadow);
 		void updateShadowBindings();
+		// the textures a shader declares
+		bool loadShaderTextures(ShaderTextureValues& textures, ShaderData& shaderData, ObjectRender& render);
+		static TextureRender* getShaderSampler(TextureFilter filter, TextureWrap wrap);
 		bool loadDepthTexture(Material& material, ShaderData& shaderData, ObjectRender& render);
 		bool loadGBufferTextures(Material& material, ShaderData& shaderData, ObjectRender& render);
 		// Every map of every layer is a slice of one array texture, so the whole terrain
 		// costs a single bind slot. Kept here, not on the component, which stays copiable.
 		struct TerrainDetailArray{
-			TextureRender render;
+			// shared by the terrains built from the same sources
+			std::shared_ptr<TextureRender> render;
 			// what each slice was built from, in array order
 			std::vector<std::string> sliceKeys;
 			// how many leading slices hold layer colors (rounded up to whole blend maps)
@@ -801,12 +894,13 @@ namespace doriax{
 		bool getSpriteLayout(MeshComponent& mesh, SpriteLayout& layout) const;
 		void bakeSpriteVertices(unsigned char* vertices, unsigned int count, const SpriteLayout& layout, const Submesh& submesh) const;
 		void appendSpriteGeometry(const SpriteBatchItem& item);
-		void applySpriteBatchUniforms(ObjectRender& render, Submesh& submesh);
+		void applySpriteBatchUniforms(ObjectRender& render, MeshComponent& mesh);
 		bool drawSpriteBatch();
 		void flushSpriteItems();
 		void flushSpriteBatch();
 		void prepareSpriteBatchBuffers();
 		void settleSprite(Entity entity, Signature signature, MeshComponent& mesh, const Transform& transform);
+		void updateMeshBounds(Entity entity, Signature signature, MeshComponent& mesh, const Transform& transform, bool instanced);
 		void unsettleSprite(Entity entity);
 		void unsettleSprites();
 		int settledIndex(Entity entity) const{
@@ -869,24 +963,24 @@ namespace doriax{
 		void updateTerrainNodesBuffer(TerrainComponent& terrain, int viewIndex);
 		// instanceView -1 draws every instance from the component buffer; lodView null is full detail
 		bool drawMesh(Entity entity, MeshComponent& mesh, Transform& transform, CameraComponent& camera, Transform& camTransform, PipelineType pipType, InstancedMeshComponent* instmesh, TerrainComponent* terrain, TilemapComponent* tilemap, int terrainView = 0, int instanceView = -1, const LodView* lodView = nullptr);
-		bool drawMeshDepth(MeshComponent& mesh, Transform& transform, const float cameraFar, const Plane frustumPlanes[6], vs_depth_t vsDepthParams, InstancedMeshComponent* instmesh, TerrainComponent* terrain, TilemapComponent* tilemap, bool forSSAO = false, PipelineType pipelineType = PIP_DEPTH, int instanceView = -1, const LodView* lodView = nullptr);
+		bool drawMeshDepth(MeshComponent& mesh, Transform& transform, const float cameraFar, const Plane frustumPlanes[6], vs_depth_t vsDepthParams, InstancedMeshComponent* instmesh, TerrainComponent* terrain, TilemapComponent* tilemap, bool forDepthPrePass = false, PipelineType pipelineType = PIP_DEPTH, int instanceView = -1, const LodView* lodView = nullptr);
 		void destroyMesh(Entity entity, MeshComponent& mesh, bool clearAssets = false);
 
-		// SSAO
-		void loadSSAO();
-		void destroySSAO();
+		// GTAO
+		void loadGTAO();
+		void destroyGTAO();
 		bool ensureDepthPrePassFramebuffer(unsigned int width, unsigned int height);
-		bool ensureSSAOFramebuffers(unsigned int width, unsigned int height);
+		bool ensureGTAOFramebuffers(unsigned int width, unsigned int height);
 		// sharedDepth != null reuses an existing packed-depth texture (the SSR G-buffer),
-		// skipping the SSAO depth pre-pass; null runs the pre-pass
-		void renderSSAO(CameraComponent& camera, TextureRender* sharedDepth = nullptr);
+		// skipping the depth pre-pass; null runs the pre-pass
+		void renderGTAO(CameraComponent& camera, TextureRender* sharedDepth = nullptr);
 
 		// SSR
 		void loadSSR();
 		void destroySSR();
 		bool ensureSceneColorFramebuffer(unsigned int width, unsigned int height);
 		bool ensureSSRFramebuffers(unsigned int width, unsigned int height);
-		void renderDepthPrePass(CameraComponent& camera); // shared depth for SSAO/SSR
+		void renderDepthPrePass(CameraComponent& camera); // shared depth for GTAO/SSR
 		// G-buffer geometry pass for SSR: MRT packed depth + view-space normal/roughness/metallic
 		bool ensureGBufferFramebuffer(unsigned int width, unsigned int height);
 		void renderGBufferPass(CameraComponent& camera);
@@ -898,7 +992,9 @@ namespace doriax{
 		void loadBlit();
 		void destroyBlit();
 		bool ensureFixedResFramebuffer(unsigned int width, unsigned int height, TextureFilter filter);
-		// draws source over destination (the swapchain when null), in viewport or the whole target
+		// cleared to the background; the engine framebuffer keeps the scene in its view rect
+		void startFullscreenPass(CameraRender& passRender, FramebufferRender* target);
+		// copies source into destination (the swapchain when null), in viewport or the whole target
 		void renderBlit(TextureRender* source, FramebufferRender* destination, const Rect* viewport);
 		// the fullscreen blit draw alone, in the pass already started
 		void drawBlit(TextureRender* source, PipelineType pipeline, bool flipY);
@@ -912,8 +1008,30 @@ namespace doriax{
 		void updatePostProcessUniforms();
 		void destroyPostProcess();
 		bool ensurePostProcessFramebuffers(unsigned int width, unsigned int height);
-		// runs the chain from ping-pong buffer 0 into destination (swapchain when null)
-		void renderPostProcess(FramebufferRender* destination);
+		// loads the engine stages and the buffers for this size; false when nothing would run
+		bool preparePostProcess(unsigned int width, unsigned int height, bool& bloom, bool& toneMapping);
+		// runs bloom, tone mapping and the chain from ping-pong buffer 0 into destination (swapchain when null)
+		void renderPostProcess(FramebufferRender* destination, bool bloom, bool toneMapping);
+
+		// bloom
+		void loadBloom();
+		void destroyBloom();
+		bool ensureBloomFramebuffers(unsigned int width, unsigned int height);
+		void destroyBloomFramebuffers();
+		// source with its glow added, into destination
+		void renderBloom(TextureRender* source, FramebufferRender* destination);
+
+		// the camera runs bloom, tone mapping or the user passes over its image
+		bool wantsPostProcess(const CameraComponent& camera) const;
+
+		// HDR and tone mapping
+		bool isHDRActive() const;
+		bool needsToneMapping() const;
+		// of the main camera targets the chain reads: float with HDR
+		ColorFormat getSceneColorFormat() const;
+		void loadToneMapping();
+		void destroyToneMapping();
+		void renderToneMapping(TextureRender* source, FramebufferRender* destination);
 
 		bool drawUI(UIComponent& ui, Transform& transform, PipelineType pipType);
 		void destroyUI(Entity entity, UIComponent& ui);
@@ -947,10 +1065,13 @@ namespace doriax{
 		void destroyCamera(CameraComponent& camera, bool entityDestroyed);
 		
 		void updateSkyViewProjection(SkyComponent& sky, CameraComponent& camera);
+		Matrix4 getSkyViewProjection(const CameraComponent& camera, float rotation) const;
 		void updateLightFromScene(LightComponent& light, Transform& transform, CameraComponent& camera, Transform& cameraTransform);
 		void updatePoints(PointsComponent& points, Transform& transform, CameraComponent& camera, Transform& camTransform);
 		void updateTerrain(TerrainComponent& terrain, Transform& transform, CameraComponent& camera, Transform& cameraTransform, int viewIndex);
 		void updateCameraFrustumPlanes(const Matrix4 viewProjectionMatrix, Plane* frustumPlanes);
+		// NULL_ENTITY: no view parameters, the declared defaults apply
+		void setEffectView(Entity cameraEntity, const CameraComponent& camera, const Transform& cameraTransform);
 		void updateInstancedMesh(InstancedMeshComponent& instmesh, MeshComponent& mesh, Transform& transform, CameraComponent& camera, Transform& camTransform);
 
 		void sortPoints(PointsComponent& points, Transform& transform, CameraComponent& camera, Transform& camTransform);
@@ -958,8 +1079,86 @@ namespace doriax{
 
 	public:
 
+		// What the shaders of the meshes depend on in the scene
+		struct SceneShading{
+			bool lights = false;
+			bool shadows = false;
+			bool onlyDirectionalLights = false;
+			bool fog = false;
+			bool fogSky = false;
+			bool ibl = false;
+			bool reflectionProbes = false;
+			bool waterDepth = false;
+			bool lights2D = false;
+			bool shadows2D = false;
+		};
+
+		// What a submesh has of its mesh buffers, for its shaders
+		struct SubmeshAttributes{
+			bool texCoord1 = false;
+			bool texCoord2 = false;
+			bool normal = false;
+			bool normalMap = false;
+			bool tangent = false;
+			bool vertexColor3 = false;
+			bool vertexColor4 = false;
+			bool skinning = false;
+			bool morphTarget = false;
+			bool morphNormal = false;
+			bool morphTangent = false;
+		};
+
+		// The shader variants of a submesh, and what they were chosen from
+		struct SubmeshShading{
+			bool unlit = false;
+			bool punctual = false;
+			bool ibl = false;
+			bool useIBL = false;
+			bool mirror = false;
+			bool hasTexture1 = false;
+			bool hasTexture2 = false;
+			bool hasNormalMap = false;
+			bool hasNormal = false;
+			bool hasTangent = false;
+			bool receiveShadows = false;
+			bool light2d = false;
+			bool shadows2d = false;
+			bool gtao = false;
+			bool alphaMask = false;
+			bool alphaOpaque = false;
+			bool depthAlphaMask = false;
+			bool depthTexture = false;
+			bool instanceFade = false;
+			bool terrainSurface = false;
+			bool hookUV1 = false;
+			bool hookNormals = false;
+			bool hookColor3 = false;
+			bool hookColor4 = false;
+			bool hookUV2 = false;
+			bool hookTangents = false;
+			std::string materialShader;
+			uint16_t shaderFileId = 0;
+			uint32_t properties = 0;
+			// used when depthPass and gbuffer are set
+			bool depthPass = false;
+			uint32_t depthProperties = 0;
+			bool gbuffer = false;
+			uint32_t gbufferProperties = 0;
+		};
+
 		RenderSystem(Scene* scene);
 		virtual ~RenderSystem();
+
+		// as the scene draws now
+		SceneShading getSceneShading() const;
+		// from the components alone, for an editor that never drew the scene
+		SceneShading getAuthoredSceneShading() const;
+		static SubmeshAttributes getSubmeshAttributes(const MeshComponent& mesh, int submeshIndex, bool skinned);
+		// the variants loadMesh takes, the editor collects them for exports
+		SubmeshShading getSubmeshShading(Entity entity, const MeshComponent& mesh, int submeshIndex, const SubmeshAttributes& attributes, const SceneShading& shading, const InstancedMeshComponent* instmesh, const TerrainComponent* terrain) const;
+		static bool checkPBRTextures(const Material& material, const MeshComponent& mesh, const SceneShading& shading);
+		static uint32_t getUIShaderProperties(bool hasTexture, bool isText);
+		static uint32_t getPointsShaderProperties(const PointsComponent& points);
 
 		// Editor-only viewport debug override (see member declaration). Toggling it
 		// reloads every mesh, since cull mode is baked into the pipeline at load time.
@@ -974,7 +1173,9 @@ namespace doriax{
 		// already baked either way.
 		void setDisableFixedResolution(bool disableFixedResolution);
 
-		void setWaterPaused(bool waterPaused);
+		void setAnimationPaused(bool animationPaused);
+		// restarts the clock of the effect functions, the editor calls it on Stop
+		void resetAnimationTime();
 		// moves the waves by the update time since the last call; draw() does it after drawing
 		void advanceWaters();
 		// drops all wakes, the editor calls it on Stop
@@ -1007,6 +1208,10 @@ namespace doriax{
 
 		void updateFramebuffer(CameraComponent& camera);
 		void updateTransform(Transform& transform, Entity entity);
+		// world matrices only, needUpdate stays set for the next update
+		void updateTransforms();
+		// mesh world boxes from the current transforms, flags stay set for the next update
+		void updateWorldBounds();
 		void updateCamera(CameraComponent& camera, Transform& transform);
 		void updateMirrors(Entity mainCameraEntity);
 		Entity createMirrorCamera(Entity mirrorEntity);
@@ -1031,7 +1236,7 @@ namespace doriax{
 		void updateSpriteBatch(Entity entity);
 		void needReloadPostProcess();
 		void needUpdatePostProcessUniforms();
-		// components inheriting the default shader of this type rewrite their custom blocks
+		// components inheriting the default shader of this type rewrite their parameters
 		void needUpdateDefaultShaderUniforms(ShaderType type);
 		void needReloadUIs();
 		void needReloadSky();

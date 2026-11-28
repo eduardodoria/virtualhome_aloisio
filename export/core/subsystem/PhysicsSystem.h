@@ -9,6 +9,8 @@
 #include "math/Vector3.h"
 #include "math/Vector4.h"
 #include "math/Quaternion.h"
+#include "math/Rect.h"
+#include "component/TilemapComponent.h"
 #ifdef DORIAX_PHYSICS_2D
 #include "component/Body2DComponent.h"
 #include "component/Joint2DComponent.h"
@@ -21,6 +23,7 @@
 #include "object/physics/Body3D.h"
 #include "object/physics/CollideShapeResult3D.h"
 #include "object/physics/Contact3D.h"
+#include "component/Character3DComponent.h"
 #include "Jolt/Jolt.h"
 #include "Jolt/Core/JobSystemThreadPool.h"
 #include "Jolt/Physics/Body/MotionQuality.h"
@@ -37,11 +40,14 @@
 
 namespace doriax{
 
+	struct JoltCallbackScope;
 	class JoltActivationListener;
+	class JoltCharacterListener;
 	class JoltContactListener;
 	
 
 	class DORIAX_API PhysicsSystem : public SubSystem {
+		friend struct JoltCallbackScope;
 
 	private:
 		Vector2 gravity2D;
@@ -49,18 +55,33 @@ namespace doriax{
 
 		bool interpolation = true;
 
+		static void logJointWait(bool& logged, const char* message);
+
 #ifdef DORIAX_PHYSICS_2D
 		b2WorldId world2D;
 		float pointsToMeterScale2D;
+		bool steppingWorld2D = false;
+
+		// Handles a teardown could not release while stepping.
+		std::vector<b2BodyId> pendingBodyDestroy2D;
+		std::vector<b2JointId> pendingJointDestroy2D;
+
+		void flushPendingDestroys2D();
+		bool prepareJoint2D(Joint2DComponent& joint, Entity bodyA, Entity bodyB);
 #endif
 #ifdef DORIAX_PHYSICS_3D
 		bool lock3DBodies;
 		bool steppingWorld3D = false;
+		// in a Jolt callback that may hold bodies: what changes the world waits
+		bool insideCallback3D = false;
 
 		void flushPendingDestroys3D();
+		bool prepareJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB);
+		bool loadKeptJoint3D(Joint3DComponent& joint);
 		bool useLockedInterfaces3D() const;
 
 		JoltActivationListener* activationListener3D;
+		JoltCharacterListener* characterListener3D;
 		JoltContactListener* contactListener3D;
 
         // Process-wide singletons shared by every scene; not owned here.
@@ -73,6 +94,9 @@ namespace doriax{
 		// destroyed first, releasing while the world they belong to is still alive.
 		std::vector<JPH::BodyID> pendingBodyDestroy3D;
 		std::vector<JPH::Ref<JPH::TwoBodyConstraint>> pendingJointDestroy3D;
+		std::vector<JPH::CharacterVirtual*> pendingCharacterDestroy3D;
+
+		JPH::CharacterVsCharacterCollisionSimple characterCollision3D;
 
 		JPH::BroadPhaseLayerInterfaceMask* broad_phase_layer_interface;
 		JPH::ObjectVsBroadPhaseLayerFilterMask* object_vs_broadphase_layer_filter;
@@ -99,6 +123,14 @@ namespace doriax{
 		bool createShape3DForIndex(Entity entity, Body3DComponent& body, size_t index);
 
 		bool createGenericJoltBody(Entity entity, Body3DComponent& body, const JPH::ShapeRefC shape);
+
+		JPH::ShapeRefC createCharacterShape3D(Entity entity, float height, float radius, float size);
+		// contacts under it hold the character up, a ramp it walks always does
+		JPH::Plane getCharacter3DSupportingVolume(const Character3DComponent& character, float radius, const Vector3& scale, float padding);
+		void refreshCharacter3DContacts(JPH::CharacterVirtual* character);
+		void updateCharacter3D(Entity entity, float stepTime);
+		// not built yet, asked again, or failed at another scale
+		bool needsCharacterLoad3D(Entity entity, const Character3DComponent& character);
 
 		static Vector3 absScale(const Vector3& scale);
 		static float maxScaleXZ(const Vector3& scale);
@@ -134,6 +166,14 @@ namespace doriax{
 #ifdef DORIAX_PHYSICS_2D
 		float getPointsToMeterScale2D() const;
 		void setPointsToMeterScale2D(float pointsToMeterScale2D);
+
+		// True inside preSolve2D and shouldCollide2D. Box2D locks the world for the whole
+		// step, so a body can only be read then. Other changes are refused or wait for it.
+		bool isSteppingWorld2D() const;
+
+		// pushes shapes facing the position, impulsePerLength is per metre of their outline
+		void explode2D(Vector2 position, float radius, float falloff, float impulsePerLength);
+		void explode2D(Vector2 position, float radius, float falloff, float impulsePerLength, uint16_t maskBits);
 #endif
 
 #ifdef DORIAX_PHYSICS_3D
@@ -169,11 +209,12 @@ namespace doriax{
 #ifdef DORIAX_PHYSICS_3D
 		FunctionSubscribe<void(Body3D)> onBodyActivated3D;
 		FunctionSubscribe<void(Body3D)> onBodyDeactivated3D;
-		FunctionSubscribe<void(Body3D, Body3D, Contact3D)> onContactAdded3D;
-		FunctionSubscribe<void(Body3D, Body3D, Contact3D)> onContactPersisted3D;
-		FunctionSubscribe<void(Body3D, Body3D, unsigned long, unsigned long)> onContactRemoved3D;
+		// each side is a Body3D or a Character3D, through its inner body
+		FunctionSubscribe<void(Collider3D, Collider3D, Contact3D)> onContactAdded3D;
+		FunctionSubscribe<void(Collider3D, Collider3D, Contact3D)> onContactPersisted3D;
+		FunctionSubscribe<void(Collider3D, Collider3D, unsigned long, unsigned long)> onContactRemoved3D;
 
-		FunctionSubscribe<bool(Body3D, Body3D, Vector3, CollideShapeResult3D)> shouldCollide3D;
+		FunctionSubscribe<bool(Collider3D, Collider3D, Vector3, CollideShapeResult3D)> shouldCollide3D;
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
@@ -184,6 +225,8 @@ namespace doriax{
 #ifdef DORIAX_PHYSICS_3D
 		void createBody3D(Entity entity);
 		void removeBody3D(Entity entity);
+		void createCharacter3D(Entity entity);
+		void removeCharacter3D(Entity entity);
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
@@ -191,13 +234,24 @@ namespace doriax{
 		b2BodyId getBody(Entity entity);
 
 		bool loadBody2D(Entity entity);
+		void loadAndPlaceBody2D(Entity entity);
 		void destroyBody2D(Body2DComponent& body);
 #endif
 
 #ifdef DORIAX_PHYSICS_3D
 		JPH::PhysicsSystem* getWorld3D();
 		bool loadBody3D(Entity entity);
+		void loadAndPlaceBody3D(Entity entity);
 		void destroyBody3D(Body3DComponent& body);
+
+		bool loadCharacter3D(Entity entity);
+		void destroyCharacter3D(Character3DComponent& character);
+		// teleports and finds its ground again at once
+		void setCharacter3DPosition(Entity entity, Character3DComponent& character, Vector3 position);
+		// with checkFit, false when the new capsule does not fit
+		bool setCharacter3DShape(Entity entity, Character3DComponent& character, float height, float radius, bool checkFit);
+		// applies maxSlopeAngle and supportAngle to a built character
+		void updateCharacter3DSupport(Character3DComponent& character);
 #endif
 
 		// Draws the body in its entity, alpha of the way from its pose before the last step.
@@ -207,6 +261,7 @@ namespace doriax{
 #endif
 #ifdef DORIAX_PHYSICS_3D
 		void updateTransformFromBody3D(Entity entity, Body3DComponent& body, float alpha);
+		void updateTransformFromCharacter3D(Entity entity, Character3DComponent& character, float alpha);
 #endif
 
 		// Geometry of the entity's meshes, or of its model's mesh nodes when it has none.
@@ -214,6 +269,8 @@ namespace doriax{
 		static uint64_t getMeshSignature(Scene* scene, Entity entity);
 		// in the entity's local space: planes xyz = outward normal and w = distance; needs 3D physics
 		static bool getMeshConvexHull(Scene* scene, Entity entity, std::vector<Vector4>& planes, std::vector<Vector3>& points);
+		// boxes of a tilemap shape source in local space, tiles that touch are merged
+		static std::vector<Rect> getTilemapCollisionRects(const TilemapComponent& tilemap);
 
 #ifdef DORIAX_PHYSICS_3D
 		JPH::Quat toValidatedJoltRotation(const Quaternion& rotation, Entity entity, int shapeIndex);
@@ -256,6 +313,8 @@ namespace doriax{
 		bool loadRackAndPinionJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB, Entity hinge, Entity slider, int numTeethRack, int numTeethGear, int rackLength);
 		bool loadPulleyJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB, Vector3 anchorA, Vector3 anchorB, Vector3 fixedPointA, Vector3 fixedPointB);
 		void destroyJoint3D(Joint3DComponent& joint);
+		void updateJointMotor3D(Joint3DComponent& joint);
+		float getJointPosition3D(const Joint3DComponent& joint) const;
 
 		void addBroadPhaseLayer3D(uint8_t index, uint32_t groupsToInclude);
 		void addBroadPhaseLayer3D(uint8_t index, uint32_t groupsToInclude, uint32_t groupsToExclude);

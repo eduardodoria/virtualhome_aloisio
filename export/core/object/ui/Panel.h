@@ -9,6 +9,10 @@
 #include "Container.h"
 
 namespace doriax{
+    /// A draggable, resizable floating window panel. `Panel` extends Image with a header bar that can
+    /// display a title, and an optional container area below it. Users can drag the header to move the
+    /// panel, drag the edges to resize it, and click to bring it to the front of other panels.
+    /// https://docs.doriax.org/reference/classes/panel/
     class DORIAX_API Panel: public Image{
     private:
         void ensureHeader();
@@ -21,13 +25,19 @@ namespace doriax{
         Panel(Scene* scene, Entity entity);
         virtual ~Panel();
 
+        /// Returns `true` if a header bar has been created (i.e. `setTitle()` has been called or a header
+        /// texture has been set).
         bool hasHeader() const;
 
         Image getHeaderImageObject() const;
         Container getHeaderContainerObject() const;
         Text getHeaderTextObject() const;
 
+        /// The window title shown in the header bar. Setting a non-empty title automatically creates child
+        /// Text and Container entities for the header.
         void setTitle(const std::string& text);
+        /// The window title shown in the header bar. Setting a non-empty title automatically creates child
+        /// Text and Container entities for the header.
         std::string getTitle() const;
 
         void setTitleAnchorPreset(AnchorPreset titleAnchorPreset);
@@ -65,13 +75,21 @@ namespace doriax{
         int getHeaderMarginBottom() const;
 
         void setMinSize(int minWidth, int minHeight);
+        /// Minimum dimensions when canResize is `true`.
         void setMinWidth(int minWidth);
+        /// Minimum dimensions when canResize is `true`.
         void setMinHeight(int minHeight);
 
+        /// Minimum dimensions when canResize is `true`.
         int getMinWidth() const;
+        /// Minimum dimensions when canResize is `true`.
         int getMinHeight() const;
 
+        /// The width in pixels of the invisible hit area at the panel edges that triggers resize drag.
+        /// Default is `6`.
         void setResizeMargin(int resizeMargin);
+        /// The width in pixels of the invisible hit area at the panel edges that triggers resize drag.
+        /// Default is `6`.
         int getResizeMargin() const;
 
         void setWindowProperties(const bool canMove, const bool canResize, const bool canBringToFront);

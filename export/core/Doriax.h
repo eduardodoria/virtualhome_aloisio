@@ -45,6 +45,7 @@
 #include "component/BoneComponent.h"
 #include "component/ButtonComponent.h"
 #include "component/CameraComponent.h"
+#include "component/Character3DComponent.h"
 #include "component/ColorActionComponent.h"
 #include "component/FogComponent.h"
 #include "component/ImageComponent.h"
@@ -78,6 +79,7 @@
 #include "component/SkyComponent.h"
 #include "component/WaterComponent.h"
 #include "component/WaterExclusionComponent.h"
+#include "component/NetworkComponent.h"
 #include "component/SpriteAnimationComponent.h"
 #include "component/SpriteComponent.h"
 #include "component/TerrainComponent.h"
@@ -143,6 +145,8 @@
 #endif
 #ifdef DORIAX_PHYSICS_3D
 #include "object/physics/Body3D.h"
+#include "object/physics/Character3D.h"
+#include "object/physics/Collider3D.h"
 #include "object/physics/CollideShapeResult3D.h"
 #include "object/physics/Contact3D.h"
 #include "object/physics/Joint3D.h"
@@ -191,12 +195,14 @@
 #include "service/AdMob.h"
 #include "service/InAppPurchase.h"
 #include "service/WebPortal.h"
+#include "networking/Network.h"
 
 #include "shader/ShaderData.h"
 #include "shader/ShaderDataSerializer.h"
 
 #include "subsystem/ActionSystem.h"
 #include "subsystem/AudioSystem.h"
+#include "subsystem/NetworkSystem.h"
 #include "subsystem/MeshSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "subsystem/RenderSystem.h"

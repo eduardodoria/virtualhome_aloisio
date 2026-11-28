@@ -10,64 +10,103 @@
 #include "File.h"
 
 #include "System.h"
+#include "Log.h"
+
+#include <climits>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace doriax;
 
 File::File(){
     fileHandle = NULL;
+    modified = false;
+    writing = false;
+    seekable = false;
 }
 
-File::File(FILE *fp) {
+File::File(FILE *fp): File() {
     this->fileHandle = fp;
+    seekable = fp && ftell(fp) >= 0;
 }
 
-File::File(const char *aFilename, bool write){
-    open(aFilename, write);
-}
-
-File::File(const File& f){
-    this->fileHandle = f.fileHandle;
-}
-
-File& File::operator = ( const File& f ){
-    this->fileHandle = f.fileHandle;
-
-    return *this;
+File::File(const char *aFilename, bool write): File(){
+    if (open(aFilename, write) != FileErrors::FILEDATA_OK)
+        Log::error("Can't open file: %s", aFilename ? aFilename : "(nil)");
 }
 
 File::~File() {
-    if (fileHandle)
-        close();
+    close();
 }
 
 int File::eof() {
-    return feof(fileHandle);
+    if (!fileHandle)
+        return 1;
+    setWriting(false);
+    // peeking a pipe could block, it only knows after a failed read
+    if (!seekable)
+        return feof(fileHandle);
+    // peeks a byte, a failed peek can't leave its flags on the stream
+    int c = fgetc(fileHandle);
+    if (c == EOF) {
+        clearerr(fileHandle);
+        return 1;
+    }
+    ungetc(c, fileHandle);
+    return 0;
 }
 
 unsigned int File::read(unsigned char *aDst, unsigned int aBytes) {
+    if (!fileHandle)
+        return 0;
+    setWriting(false);
     return (unsigned int)fread(aDst, 1, aBytes, fileHandle);
 }
 
 unsigned int File::write(unsigned char *aSrc, unsigned int aBytes){
+    if (!fileHandle)
+        return 0;
+    setWriting(true);
     unsigned int r = (unsigned int)fwrite(aSrc, 1, aBytes, fileHandle);
+    modified = true;
     System::instance().syncFileSystem();
     return r;
 }
 
 unsigned int File::length() {
-    int pos = ftell(fileHandle);
+    if (!fileHandle)
+        return 0;
+    #ifndef _WIN32
+    // seeking a directory reports a made-up size, Windows can't open one
+    struct stat info;
+    if (fstat(fileno(fileHandle), &info) == 0 && S_ISDIR(info.st_mode))
+        return 0;
+    #endif
+    long pos = ftell(fileHandle);
+    if (pos < 0)
+        return 0;
     fseek(fileHandle, 0, SEEK_END);
-    int len = ftell(fileHandle);
+    long len = ftell(fileHandle);
     fseek(fileHandle, pos, SEEK_SET);
-    return len;
+    if (len < 0 || (unsigned long)len > UINT_MAX)
+        return 0;
+    return (unsigned int)len;
 }
 
 void File::seek(int aOffset) {
-    fseek(fileHandle, aOffset, SEEK_SET);
+    if (!fileHandle)
+        return;
+    // a negative offset counts back from the end and stops at the start
+    if (aOffset >= 0 || fseek(fileHandle, aOffset, SEEK_END) != 0)
+        fseek(fileHandle, aOffset >= 0 ? aOffset : 0, SEEK_SET);
 }
 
 unsigned int File::pos() {
-    return ftell(fileHandle);
+    if (!fileHandle)
+        return 0;
+    long pos = ftell(fileHandle);
+    return pos < 0 ? 0 : (unsigned int)pos;
 }
 
 FILE *File::getFilePtr() {
@@ -77,6 +116,7 @@ FILE *File::getFilePtr() {
 unsigned int File::open(const char *aFilename, bool write){
     if (!aFilename)
         return FileErrors::INVALID_PARAMETER;
+    close();
     std::string systemPath = FileData::getSystemPath(aFilename);
     if (!write)
         fileHandle = System::instance().platformFopen(systemPath.c_str(), "rb");
@@ -85,13 +125,40 @@ unsigned int File::open(const char *aFilename, bool write){
     }
     if (!fileHandle)
         return FileErrors::FILE_NOT_FOUND;
+    seekable = ftell(fileHandle) >= 0;
+    // "w+b" already truncated it
+    modified = write;
     return FileErrors::FILEDATA_OK;
 }
 
 void File::flush(){
-    fflush(fileHandle);
+    if (fileHandle) {
+        fflush(fileHandle);
+        syncWritten();
+    }
 }
 
 void File::close(){
-    fclose(fileHandle);
+    if (fileHandle) {
+        fclose(fileHandle);
+        fileHandle = NULL;
+        writing = false;
+        syncWritten();
+    }
+}
+
+void File::setWriting(bool value){
+    // C needs a seek between reading and writing
+    if (writing != value) {
+        fseek(fileHandle, 0, SEEK_CUR);
+        writing = value;
+    }
+}
+
+void File::syncWritten(){
+    // a write can leave bytes buffered until flush or close
+    if (modified) {
+        modified = false;
+        System::instance().syncFileSystem();
+    }
 }

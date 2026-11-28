@@ -68,6 +68,7 @@
 #include "component/Joint2DComponent.h"
 #include "component/Body3DComponent.h"
 #include "component/Joint3DComponent.h"
+#include "component/Character3DComponent.h"
 
 using namespace doriax;
 
@@ -228,6 +229,11 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addFunction("removeSubscriptionsByTag", &PhysicsSystem::removeSubscriptionsByTag)
 #ifdef DORIAX_PHYSICS_2D
         .addProperty("pointsToMeterScale2D", &PhysicsSystem::getPointsToMeterScale2D,  &PhysicsSystem::setPointsToMeterScale2D)
+        // True inside preSolve2D and shouldCollide2D, where a body can only be read
+        .addProperty("steppingWorld2D", &PhysicsSystem::isSteppingWorld2D)
+        .addFunction("explode2D",
+            luabridge::overload<Vector2, float, float, float>(&PhysicsSystem::explode2D),
+            luabridge::overload<Vector2, float, float, float, uint16_t>(&PhysicsSystem::explode2D))
         .addProperty("beginContact2D", [] (PhysicsSystem* self, lua_State* L) { return &self->beginContact2D; }, [] (PhysicsSystem* self, lua_State* L) { self->beginContact2D = L; })
         .addProperty("endContact2D", [] (PhysicsSystem* self, lua_State* L) { return &self->endContact2D; }, [] (PhysicsSystem* self, lua_State* L) { self->endContact2D = L; })
         .addProperty("beginSensorContact2D", [] (PhysicsSystem* self, lua_State* L) { return &self->beginSensorContact2D; }, [] (PhysicsSystem* self, lua_State* L) { self->beginSensorContact2D = L; })
@@ -268,6 +274,8 @@ void LuaBinding::registerECSClasses(lua_State *L){
 #ifdef DORIAX_PHYSICS_3D
         .addFunction("createBody3D", &PhysicsSystem::createBody3D)
         .addFunction("removeBody3D", &PhysicsSystem::removeBody3D)
+        .addFunction("createCharacter3D", &PhysicsSystem::createCharacter3D)
+        .addFunction("removeCharacter3D", &PhysicsSystem::removeCharacter3D)
         .addFunction("loadBody3D", &PhysicsSystem::loadBody3D)
         .addFunction("destroyBody3D", &PhysicsSystem::destroyBody3D)
         //.addFunction("loadShape3D", &PhysicsSystem::loadShape3D) // has jolt components
@@ -307,13 +315,20 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addFunction("parentToLayoutSpace", &UISystem::parentToLayoutSpace)
         .addFunction("layoutToParentSpace", &UISystem::layoutToParentSpace)
         .addFunction("isTextEditFocused", &UISystem::isTextEditFocused)
+        .addFunction("isTextEditTyping", &UISystem::isTextEditTyping)
         .addFunction("hasPendingImages", &UISystem::hasPendingImages)
         .addFunction("resetButtonStates", &UISystem::resetButtonStates)
+        .addFunction("setFocus", &UISystem::setFocus)
+        .addFunction("hideFocus", &UISystem::hideFocus)
         .addFunction("eventOnCharInput", &UISystem::eventOnCharInput)
         .addFunction("eventOnKeyDown", &UISystem::eventOnKeyDown)
         .addFunction("eventOnPointerDown", &UISystem::eventOnPointerDown)
         .addFunction("eventOnPointerUp", &UISystem::eventOnPointerUp)
         .addFunction("eventOnPointerMove", &UISystem::eventOnPointerMove)
+        .addFunction("eventOnNavigate", &UISystem::eventOnNavigate)
+        .addFunction("eventOnSubmitDown", &UISystem::eventOnSubmitDown)
+        .addFunction("eventOnSubmitUp", &UISystem::eventOnSubmitUp)
+        .addFunction("eventOnSubmitCancel", &UISystem::eventOnSubmitCancel)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -408,7 +423,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("minBufferCount", &UIComponent::minBufferCount)
         .addProperty("minIndicesCount", &UIComponent::minIndicesCount)
         //.addProperty("render", &UIComponent::render)
-        //.addProperty("shader", &UIComponent::shader)
+        .addProperty("shader", &UIComponent::shader, &UIComponent::shader)
         //.addProperty("shaderProperties", &UIComponent::shaderProperties)
         //.addProperty("slotVSParams", &UIComponent::slotVSParams)
         //.addProperty("slotFSParams", &UIComponent::slotFSParams)
@@ -458,6 +473,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("pressed", &ButtonComponent::pressed)
         .addProperty("hovered", &ButtonComponent::hovered)
         .addProperty("disabled", &ButtonComponent::disabled, &ButtonComponent::disabled)
+        .addProperty("focusable", &ButtonComponent::focusable, &ButtonComponent::focusable)
         .addProperty("needUpdateButton", &ButtonComponent::needUpdateButton, &ButtonComponent::needUpdateButton)
         .endClass();
 
@@ -768,6 +784,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("name", &TileRectData::name, &TileRectData::name)
         .addProperty("submeshId", &TileRectData::submeshId, &TileRectData::submeshId)
         .addProperty("rect", &TileRectData::rect, &TileRectData::rect)
+        .addProperty("collision", &TileRectData::collision, &TileRectData::collision)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -818,6 +835,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("scale", &InstanceData::scale, &InstanceData::scale)
         .addProperty("color", &InstanceData::color, &InstanceData::color)
         .addProperty("textureRect", &InstanceData::textureRect, &InstanceData::textureRect)
+        .addProperty("custom", &InstanceData::custom, &InstanceData::custom)
         .addProperty("visible", &InstanceData::visible, &InstanceData::visible)
         .endClass();
 
@@ -832,6 +850,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("localMatrix", &Transform::localMatrix)
         .addProperty("modelMatrix", &Transform::modelMatrix)
         .addProperty("visible", &Transform::visible, &Transform::visible)
+        .addProperty("visibleInHierarchy", &Transform::visibleInHierarchy)
         // reparent with addChild
         .addProperty("parent", &Transform::parent)
         .addProperty("distanceToCamera", &Transform::distanceToCamera)
@@ -839,7 +858,6 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("billboard", &Transform::billboard, &Transform::billboard)
         .addProperty("fakeBillboard", &Transform::fakeBillboard, &Transform::fakeBillboard)
         .addProperty("cylindricalBillboard", &Transform::cylindricalBillboard, &Transform::cylindricalBillboard)
-        .addProperty("needUpdateChildVisibility", &Transform::needUpdateChildVisibility, &Transform::needUpdateChildVisibility)
         .addProperty("needUpdate", &Transform::needUpdate, &Transform::needUpdate)
         .endClass();
 
@@ -899,6 +917,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("mapResolution", &LightComponent::mapResolution, &LightComponent::mapResolution)
         .addProperty("shadowCameraNearFar", &LightComponent::shadowCameraNearFar, &LightComponent::shadowCameraNearFar)
         .addProperty("numShadowCascades", &LightComponent::numShadowCascades, &LightComponent::numShadowCascades)
+        .addProperty("shadowCascadeBlend", &LightComponent::shadowCascadeBlend, &LightComponent::shadowCascadeBlend)
         .addProperty("needUpdateShadowCamera", &LightComponent::needUpdateShadowCamera, &LightComponent::needUpdateShadowCamera)
         .addProperty("needUpdateShadowMap", &LightComponent::needUpdateShadowMap, &LightComponent::needUpdateShadowMap)
         .endClass();
@@ -933,12 +952,13 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("density", &FogComponent::density, &FogComponent::density)
         .addProperty("linearStart", &FogComponent::linearStart, &FogComponent::linearStart)
         .addProperty("linearEnd", &FogComponent::linearEnd, &FogComponent::linearEnd)
+        .addProperty("skyBlend", &FogComponent::skyBlend, &FogComponent::skyBlend)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
         .beginClass<SkyComponent>("SkyComponent")
         .addProperty("loaded", &SkyComponent::loaded)
-        .addProperty("customShader", &SkyComponent::customShader, &SkyComponent::customShader)
+        .addProperty("shader", &SkyComponent::shader, &SkyComponent::shader)
         .addProperty("texture", &SkyComponent::texture, &SkyComponent::texture)
         .addProperty("color", &SkyComponent::color, &SkyComponent::color)
         .addProperty("rotation", &SkyComponent::rotation, &SkyComponent::rotation)
@@ -954,8 +974,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("loaded", &MeshComponent::loaded)
         .addProperty("vertexCount", &MeshComponent::vertexCount)
         .addProperty("numSubmeshes", &MeshComponent::numSubmeshes)
-        .addProperty("customShader", &MeshComponent::customShader, &MeshComponent::customShader)
-        .addProperty("customDepthShader", &MeshComponent::customDepthShader, &MeshComponent::customDepthShader)
+        .addProperty("vertexOffsetMax", &MeshComponent::vertexOffsetMax, &MeshComponent::vertexOffsetMax)
         .addProperty("aabb", &MeshComponent::aabb)
         .addProperty("worldAABB", &MeshComponent::worldAABB)
         .addProperty("receiveLights", &MeshComponent::receiveLights, &MeshComponent::receiveLights)
@@ -1058,7 +1077,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("maxPoints", &PointsComponent::maxPoints)
         .addProperty("numVisible", &PointsComponent::numVisible)
         .addProperty("aabb", &PointsComponent::aabb)
-        .addProperty("customShader", &PointsComponent::customShader, &PointsComponent::customShader)
+        .addProperty("shader", &PointsComponent::shader, &PointsComponent::shader)
         .addProperty("texture", &PointsComponent::texture, &PointsComponent::texture)
         .addProperty("transparent", &PointsComponent::transparent, &PointsComponent::transparent)
         .addProperty("autoTransparency", &PointsComponent::autoTransparency, &PointsComponent::autoTransparency)
@@ -1074,7 +1093,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("lines", &LinesComponent::lines, &LinesComponent::lines)
         // buffer size, set with Lines.maxLines
         .addProperty("maxLines", &LinesComponent::maxLines)
-        .addProperty("customShader", &LinesComponent::customShader, &LinesComponent::customShader)
+        .addProperty("shader", &LinesComponent::shader, &LinesComponent::shader)
         .addProperty("needUpdateBuffer", &LinesComponent::needUpdateBuffer, &LinesComponent::needUpdateBuffer)
         .addProperty("needReload", &LinesComponent::needReload, &LinesComponent::needReload)
         .endClass();
@@ -1097,6 +1116,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("minDrawDistance", &TerrainFoliageLayer::minDrawDistance, &TerrainFoliageLayer::minDrawDistance)
         .addProperty("seed", &TerrainFoliageLayer::seed, &TerrainFoliageLayer::seed)
         .addProperty("castShadows", &TerrainFoliageLayer::castShadows, &TerrainFoliageLayer::castShadows)
+        .addProperty("windSway", &TerrainFoliageLayer::windSway, &TerrainFoliageLayer::windSway)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -1128,8 +1148,7 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("loaded", &WaterComponent::loaded)
         .addProperty("aabb", &WaterComponent::aabb)
         .addProperty("worldAABB", &WaterComponent::worldAABB)
-        .addProperty("customShader", &WaterComponent::customShader, &WaterComponent::customShader)
-        .addProperty("customUnderwaterShader", &WaterComponent::customUnderwaterShader, &WaterComponent::customUnderwaterShader)
+        .addProperty("shader", &WaterComponent::shader, &WaterComponent::shader)
         .addProperty("size", &WaterComponent::size, &WaterComponent::size)
         .addProperty("subdivisions", &WaterComponent::subdivisions, &WaterComponent::subdivisions)
         // linear, unlike the Water setters which convert from sRGB
@@ -1395,11 +1414,37 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("numTeethRack", &Joint3DComponent::numTeethRack, &Joint3DComponent::numTeethRack)
         .addProperty("numTeethGear", &Joint3DComponent::numTeethGear, &Joint3DComponent::numTeethGear)
         .addProperty("rackLength", &Joint3DComponent::rackLength, &Joint3DComponent::rackLength)
+        .addProperty("motorState", &Joint3DComponent::motorState, &Joint3DComponent::motorState)
+        .addProperty("motorTargetVelocity", &Joint3DComponent::motorTargetVelocity, &Joint3DComponent::motorTargetVelocity)
+        .addProperty("motorTargetPosition", &Joint3DComponent::motorTargetPosition, &Joint3DComponent::motorTargetPosition)
+        .addProperty("motorFrequency", &Joint3DComponent::motorFrequency, &Joint3DComponent::motorFrequency)
+        .addProperty("motorDamping", &Joint3DComponent::motorDamping, &Joint3DComponent::motorDamping)
+        .addProperty("motorMaxForce", &Joint3DComponent::motorMaxForce, &Joint3DComponent::motorMaxForce)
         .addProperty("pathPoints", &Joint3DComponent::pathPoints, &Joint3DComponent::pathPoints)
         .addProperty("pathPosition", &Joint3DComponent::pathPosition, &Joint3DComponent::pathPosition)
         .addProperty("isLooping", &Joint3DComponent::isLooping, &Joint3DComponent::isLooping)
         .addProperty("autoAnchors", &Joint3DComponent::autoAnchors, &Joint3DComponent::autoAnchors)
         .addProperty("needUpdateJoint", &Joint3DComponent::needUpdateJoint, &Joint3DComponent::needUpdateJoint)
+        .addProperty("needUpdateMotor", &Joint3DComponent::needUpdateMotor, &Joint3DComponent::needUpdateMotor)
+        .endClass();
+
+    luabridge::getGlobalNamespace(L)
+        .beginClass<Character3DComponent>("Character3DComponent")
+        .addProperty("height", &Character3DComponent::height, &Character3DComponent::height)
+        .addProperty("radius", &Character3DComponent::radius, &Character3DComponent::radius)
+        .addProperty("maxSlopeAngle", &Character3DComponent::maxSlopeAngle, &Character3DComponent::maxSlopeAngle)
+        .addProperty("supportAngle", &Character3DComponent::supportAngle, &Character3DComponent::supportAngle)
+        .addProperty("stepUp", &Character3DComponent::stepUp, &Character3DComponent::stepUp)
+        .addProperty("stepDown", &Character3DComponent::stepDown, &Character3DComponent::stepDown)
+        .addProperty("mass", &Character3DComponent::mass, &Character3DComponent::mass)
+        .addProperty("maxStrength", &Character3DComponent::maxStrength, &Character3DComponent::maxStrength)
+        .addProperty("padding", &Character3DComponent::padding, &Character3DComponent::padding)
+        .addProperty("gravityFactor", &Character3DComponent::gravityFactor, &Character3DComponent::gravityFactor)
+        .addProperty("airControl", &Character3DComponent::airControl, &Character3DComponent::airControl)
+        .addProperty("innerBody", &Character3DComponent::innerBody, &Character3DComponent::innerBody)
+        .addProperty("kinematic", &Character3DComponent::kinematic, &Character3DComponent::kinematic)
+        .addProperty("moveVelocity", &Character3DComponent::moveVelocity, &Character3DComponent::moveVelocity)
+        .addProperty("needReloadCharacter", &Character3DComponent::needReloadCharacter, &Character3DComponent::needReloadCharacter)
         .endClass();
 #endif
 

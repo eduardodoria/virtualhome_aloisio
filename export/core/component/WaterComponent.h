@@ -13,7 +13,8 @@
 #include "render/ObjectRender.h"
 #include "render/ShaderRender.h"
 #include "render/TextureRender.h"
-#include "shader/ShaderUniforms.h"
+#include "shader/ShaderParameters.h"
+#include "shader/ShaderTextures.h"
 #include "texture/Texture.h"
 #include "util/Color.h"
 #include <memory>
@@ -42,35 +43,32 @@ namespace doriax{
         AABB worldAABB;
 
         ObjectRender render;
-        std::shared_ptr<ShaderRender> shader;
+        std::shared_ptr<ShaderRender> shaderRender;
         uint32_t shaderProperties = 0;
-        // optional user-forked shader: project-relative base path (no extension),
-        // empty = built-in. customShaderId is the resolved id for ShaderPool keys.
-        std::string customShader;
+        // .glsl file with the shader hooks, the scene default when empty
+        std::string shader;
         uint16_t customShaderId = 0;
         int slotVSParams = -1;
         int slotFSParams = -1;
-        unsigned int fsParamsSize = 0; // as the shader declares it, shorter in forks of older versions
         int slotFSLighting = -1;
         int slotFSFog = -1;
-        int slotVSShadows = -1;
         int slotFSShadows = -1;
-        int slotFSShadowProjection = -1;
-        int slotFSPointShadows = -1;
-        // values of the fork's custom uniform blocks, by member name
+        // values of the shader's declared parameters, by name
         ShaderUniformValues shaderUniforms;
+        ShaderTextureValues shaderTextures;
         bool needUpdateShaderUniforms = false;
-        CustomUniformBlock customVSParams;
-        CustomUniformBlock customFSParams;
+        ShaderParameterBlock paramsVS;
+        ShaderParameterBlock paramsFS;
 
         // the fullscreen fade seen from inside, loaded with the water while underwater is on
         bool underwaterLoaded = false;
         ObjectRender underwaterRender;
         std::shared_ptr<ShaderRender> underwaterShader;
-        std::string customUnderwaterShader; // fork of underwater.frag, built-in when empty
+        // the water's shader file, built for the fade
         uint16_t customUnderwaterShaderId = 0;
         int slotUnderwaterParams = -1;
-        CustomUniformBlock customUnderwaterParams;
+        ShaderParameterBlock underwaterParamsVS;
+        ShaderParameterBlock underwaterParamsFS;
 
         Vector2 size = Vector2(50.0f, 50.0f);
         unsigned int subdivisions = 128;
@@ -96,7 +94,7 @@ namespace doriax{
 
         Vector3 foamColor = Vector3(1.0f, 1.0f, 1.0f); // linear color
         float shoreFoam = 0.4f; // depth covered by shore foam
-        float crestFoam = 0.15f;
+        float crestFoam = 0.15f; // whitecaps, 0 = none
 
         bool receiveShadows = true;
         bool depthEffects = true; // shore foam and depth tint from the scene depth
@@ -120,11 +118,13 @@ namespace doriax{
         int wakeOrigin[2] = {0, 0}; // world texel at the map corner
         float wakeTexelSize = 0.0f;
         bool wakeActive = false;
+        bool wakeEmpty = false; // the last map built was all zero
         bool wakeNeedUpload = false;
 
         // advanced by RenderSystem::advanceWaters() at the end of each frame
         float wavePhase[WATER_WAVE_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
         Vector2 rippleOffset[2] = {Vector2(0.0f, 0.0f), Vector2(0.0f, 0.0f)};
+        float crestTravel = 0.0f; // whitecap travel in wavelengths
         float time = 0.0f;
         float pendingTime = 0.0f; // update time not applied yet
 

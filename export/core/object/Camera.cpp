@@ -638,6 +638,30 @@ float Camera::getDistanceFromTarget() const {
     return (transform.position - camera.target).length();
 }
 
+void Camera::setShaderParameter(const std::string& collection, const std::string& name, const Vector4& value){
+    scene->setViewShaderParameter(entity, collection, name, value);
+}
+
+void Camera::setShaderParameter(const std::string& collection, const std::string& name, const Vector3& value){
+    setShaderParameter(collection, name, Vector4(value.x, value.y, value.z, 0.0f));
+}
+
+void Camera::setShaderParameter(const std::string& collection, const std::string& name, const Vector2& value){
+    setShaderParameter(collection, name, Vector4(value.x, value.y, 0.0f, 0.0f));
+}
+
+void Camera::setShaderParameter(const std::string& collection, const std::string& name, float value){
+    setShaderParameter(collection, name, Vector4(value, 0.0f, 0.0f, 0.0f));
+}
+
+Vector4 Camera::getShaderParameter(const std::string& collection, const std::string& name) const{
+    return scene->getViewShaderParameter(entity, collection, name);
+}
+
+bool Camera::clearShaderParameter(const std::string& collection, const std::string& name){
+    return scene->clearViewShaderParameter(entity, collection, name);
+}
+
 void Camera::updateCamera(){
     Transform& transform = getComponent<Transform>();
     CameraComponent& camera = getComponent<CameraComponent>();

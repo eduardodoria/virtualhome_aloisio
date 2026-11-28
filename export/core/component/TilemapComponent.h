@@ -27,6 +27,7 @@ namespace doriax{
         std::string name;
         int submeshId = -1;
         Rect rect;
+        bool collision = true; // solid in a Body2D shape with a tilemap source
     };
     
     struct TileData{
@@ -70,6 +71,9 @@ namespace doriax{
         // using std::vector because the chunk count is derived from the tile count
         std::vector<TilemapChunk> chunks;
         std::vector<unsigned int> chunkStart;
+
+        // of the textures the tiles were built with
+        uint64_t texturesKey = 0;
 
         bool needUpdateTilemap = true;
     };

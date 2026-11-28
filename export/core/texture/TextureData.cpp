@@ -149,7 +149,7 @@ TextureData::TextureData(unsigned char* data, unsigned int dataLength) : Texture
     loadTextureFromMemory(data, dataLength);
 }
 
-TextureData::TextureData(const TextureData& v){
+TextureData::TextureData(const TextureData& v) : TextureData(){
     this->copy(v);
 }
 
@@ -368,6 +368,7 @@ bool TextureData::loadTextureFromMemory(unsigned char* data, unsigned int dataLe
 
 bool TextureData::loadCubeMapFromSingleFile(const char* filename, std::array<TextureData, 6>& data){
     TextureData texture;
+    texture.setDataOwned(true);
     if (!texture.loadTextureFromFile(filename))
         return false;
 
@@ -415,12 +416,8 @@ bool TextureData::loadCubeMapFromSingleFile(const char* filename, std::array<Tex
     // 0=+X (Right), 1=-X (Left), 2=+Y (Top), 3=-Y (Bottom), 4=+Z, 5=-Z.
     // This loader uses OpenGL-style naming: Front = +Z (4), Back = -Z (5).
 
-    // IMPORTANT:
-    // Do not assign/copy 'texture' into each face and then call crop(), because TextureData::copy()
-    // is shallow and would make all faces share the same underlying pixel pointer. The first crop()
-    // frees that buffer, and subsequent crops crash.
-    //
-    // Instead, extract each face into its own buffer.
+    // Extract each face into its own buffer: copying 'texture' per face and cropping
+    // would duplicate the whole image six times.
 
     auto extractFace = [&](int faceIndex, int xTile, int yTile){
         const int xOffset = xTile * tileW;
@@ -444,34 +441,33 @@ bool TextureData::loadCubeMapFromSingleFile(const char* filename, std::array<Tex
         }
 
         data[faceIndex] = TextureData(tileW, tileH, (unsigned int)bufsize, srcFormat, srcChannels, faceData);
+        data[faceIndex].setDataOwned(true);
     };
 
-    try {
-        // Using DORIAX convention:
-        // Right (+X)
-        extractFace(0, right[0], right[1]);
-        // Left (-X)
-        extractFace(1, left[0], left[1]);
-        // Top (+Y)
-        extractFace(2, top[0], top[1]);
-        // Bottom (-Y)
-        extractFace(3, bottom[0], bottom[1]);
-        // Front (+Z)
-        extractFace(4, front[0], front[1]);
-        // Back (-Z)
-        extractFace(5, back[0], back[1]);
-    } catch (...) {
-        texture.releaseImageData();
-        throw;
-    }
-
-    // Release temporary source image data (it is not stored in the returned faces)
-    texture.releaseImageData();
+    // Using DORIAX convention:
+    // Right (+X)
+    extractFace(0, right[0], right[1]);
+    // Left (-X)
+    extractFace(1, left[0], left[1]);
+    // Top (+Y)
+    extractFace(2, top[0], top[1]);
+    // Bottom (-Y)
+    extractFace(3, bottom[0], bottom[1]);
+    // Front (+Z)
+    extractFace(4, front[0], front[1]);
+    // Back (-Z)
+    extractFace(5, back[0], back[1]);
 
     return true;
 }
 
 void TextureData::copy ( const TextureData& v ){
+    if (this == &v)
+        return;
+
+    if (dataOwned && data != v.data)
+        releaseImageData();
+
     this->width = v.width;
     this->height = v.height;
     this->originalWidth = v.originalWidth;
@@ -487,6 +483,13 @@ void TextureData::copy ( const TextureData& v ){
     this->svgScale = v.svgScale;
 
     this->data = v.data;
+
+    // an owner's pixels can die with it, so its copy gets its own
+    if (v.dataOwned && v.data){
+        this->data = malloc(v.size);
+        if (this->data)
+            memcpy(this->data, v.data, v.size);
+    }
 }
 
 TextureData::~TextureData() {

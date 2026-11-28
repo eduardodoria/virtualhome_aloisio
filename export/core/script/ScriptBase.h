@@ -9,6 +9,10 @@
 
 namespace doriax {
 
+    /// The base class for all C++ gameplay scripts attached to entities. To create a component script
+    /// in C++, inherit from `ScriptBase` and register engine events with `REGISTER_ENGINE_EVENT` (there
+    /// are no virtual `update` overrides).
+    /// https://docs.doriax.org/reference/classes/scriptbase/
     class DORIAX_API ScriptBase {
     protected:
         Scene* scene;

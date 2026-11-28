@@ -9,6 +9,26 @@
 
 using namespace doriax;
 
+std::string ShaderTextureInfo::getSamplerName() const{
+    std::string sampler = "u_smp_";
+    if (filter == TextureFilter::NEAREST){
+        sampler += "nearest";
+    }else if (filter == TextureFilter::LINEAR){
+        sampler += "linear";
+    }else{
+        sampler += "trilinear";
+    }
+    if (wrap == TextureWrap::REPEAT){
+        sampler += "_repeat";
+    }else if (wrap == TextureWrap::MIRRORED_REPEAT){
+        sampler += "_mirror";
+    }else{
+        sampler += "_clamp";
+    }
+
+    return sampler;
+}
+
 ShaderData::ShaderData(){
 
 }
@@ -22,6 +42,9 @@ ShaderData::ShaderData(const ShaderData& d){
     this->version = d.version;
     this->es = d.es;
     this->stages = d.stages;
+    this->parameters = d.parameters;
+    this->textureParameters = d.textureParameters;
+    this->flags = d.flags;
 
     for (int i = 0; i < stages.size(); i++){
         if (this->stages[i].bytecode.data){
@@ -36,6 +59,9 @@ ShaderData& ShaderData::operator = (const ShaderData& d){
     this->version = d.version;
     this->es = d.es;
     this->stages = d.stages;
+    this->parameters = d.parameters;
+    this->textureParameters = d.textureParameters;
+    this->flags = d.flags;
 
     for (int i = 0; i < stages.size(); i++){
         if (this->stages[i].bytecode.data){
@@ -163,14 +189,8 @@ int ShaderData::getUniformBlockIndex(UniformBlockType type){
         ustr = "u_fs_fog";
     }else if (type == UniformBlockType::FS_MIRROR){
         ustr = "u_fs_mirror";
-    }else if (type == UniformBlockType::VS_SHADOWS){
-        ustr = "u_vs_shadows";
     }else if (type == UniformBlockType::FS_SHADOWS){
         ustr = "u_fs_shadows";
-    }else if (type == UniformBlockType::FS_SHADOW_PROJECTION){
-        ustr = "u_fs_shadow_projection";
-    }else if (type == UniformBlockType::FS_POINT_SHADOWS){
-        ustr = "u_fs_point_shadows";
     }else if (type == UniformBlockType::SKY_VS_PARAMS){
         ustr = "u_vs_skyParams";
     }else if (type == UniformBlockType::SKY_FS_PARAMS){
@@ -207,10 +227,10 @@ int ShaderData::getUniformBlockIndex(UniformBlockType type){
         ustr = "u_vs_terrainParams";
     }else if (type == UniformBlockType::FS_TERRAIN_LAYERS){
         ustr = "u_fs_terrainLayers";
-    }else if (type == UniformBlockType::SSAO_FS_PARAMS){
-        ustr = "u_fs_ssaoParams";
-    }else if (type == UniformBlockType::SSAO_BLUR_FS_PARAMS){
-        ustr = "u_fs_ssaoBlurParams";
+    }else if (type == UniformBlockType::GTAO_FS_PARAMS){
+        ustr = "u_fs_gtaoParams";
+    }else if (type == UniformBlockType::GTAO_BLUR_FS_PARAMS){
+        ustr = "u_fs_gtaoBlurParams";
     }else if (type == UniformBlockType::SSR_FS_PARAMS){
         ustr = "u_fs_ssrParams";
     }else if (type == UniformBlockType::SSR_BLUR_FS_PARAMS){
@@ -231,6 +251,12 @@ int ShaderData::getUniformBlockIndex(UniformBlockType type){
         ustr = "u_fs_underwaterParams";
     }else if (type == UniformBlockType::PROBE_FILTER_FS_PARAMS){
         ustr = "u_fs_probeFilterParams";
+    }else if (type == UniformBlockType::BLOOM_DOWNSAMPLE_FS_PARAMS){
+        ustr = "u_fs_bloomDownParams";
+    }else if (type == UniformBlockType::BLOOM_UPSAMPLE_FS_PARAMS){
+        ustr = "u_fs_bloomUpParams";
+    }else if (type == UniformBlockType::TONEMAP_FS_PARAMS){
+        ustr = "u_fs_toneMappingParams";
     }
 
     if (ustr.empty()){
@@ -340,10 +366,8 @@ std::pair<int, int> ShaderData::getTextureIndex(TextureShaderType type){
         texstr = "u_terrainDetail";
     }else if (type == TextureShaderType::DEPTHTEXTURE){
         texstr = "u_depthTexture";
-    }else if (type == TextureShaderType::SSAOTEXTURE){
-        texstr = "u_ssaoTexture";
-    }else if (type == TextureShaderType::NOISETEXTURE){
-        texstr = "u_noiseTexture";
+    }else if (type == TextureShaderType::GTAOTEXTURE){
+        texstr = "u_gtaoTexture";
     }else if (type == TextureShaderType::SCENECOLORTEXTURE){
         texstr = "u_sceneColorTexture";
     }else if (type == TextureShaderType::SSRTEXTURE){
@@ -368,6 +392,10 @@ std::pair<int, int> ShaderData::getTextureIndex(TextureShaderType type){
         texstr = "u_probeSourceTexture";
     }else if (type == TextureShaderType::WATERWAKE){
         texstr = "u_waterWakeTexture";
+    }else if (type == TextureShaderType::SKYCAPTURE){
+        texstr = "u_skyCaptureTexture";
+    }else if (type == TextureShaderType::BLOOMTEXTURE){
+        texstr = "u_bloomTexture";
     }
 
     if (texstr.empty()){
@@ -376,6 +404,47 @@ std::pair<int, int> ShaderData::getTextureIndex(TextureShaderType type){
     }
 
     return getTextureIndexByName(texstr);
+}
+
+bool ShaderData::samplesTexture(const std::string& name){
+    // in any stage declaring it: a texture no sampler pairs with is left out of the shader
+    for (const ShaderTextureInfo& parameter : textureParameters){
+        if (parameter.name != name)
+            continue;
+        const std::string textureName = parameter.getTextureName();
+        for (const ShaderStage& stage : stages){
+            if (stage.type != parameter.stage)
+                continue;
+            for (const ShaderTextureSamplerPair& pair : stage.textureSamplerPairs){
+                if (pair.textureName == textureName)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::pair<int, int> ShaderData::getTextureParameterIndex(const ShaderTextureInfo& texture){
+    const std::string textureName = texture.getTextureName();
+    const std::string samplerName = texture.getSamplerName();
+    for (int s = 0; s < stages.size(); s++){
+        if (stages[s].type != texture.stage)
+            continue;
+
+        int texIndex = -1;
+        for (int te = 0; te < stages[s].textures.size(); te++){
+            if (stages[s].textures[te].name == textureName){
+                texIndex = stages[s].textures[te].slot;
+            }
+        }
+        for (int sa = 0; sa < stages[s].samplers.size(); sa++){
+            if (texIndex != -1 && stages[s].samplers[sa].name == samplerName){
+                return std::pair(texIndex, stages[s].samplers[sa].slot);
+            }
+        }
+    }
+
+    return std::pair(-1, -1);
 }
 
 std::pair<int, int> ShaderData::getTextureIndexByName(const std::string& texstr){

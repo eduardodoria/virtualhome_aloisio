@@ -95,12 +95,6 @@
 #define MAX_MORPHTARGETS 8
 #endif
 
-// number of hemisphere samples in the SSAO kernel; must match the
-// SSAO_KERNEL_SIZE define injected for the ssao.frag shader (ShaderBuilder)
-#ifndef SSAO_KERNEL_SIZE
-#define SSAO_KERNEL_SIZE 32
-#endif
-
 #ifndef MAX_EXTERNAL_BUFFERS
 #define MAX_EXTERNAL_BUFFERS 20
 #endif
@@ -137,6 +131,8 @@
 #include "texture/Framebuffer.h"
 #include <atomic>
 #include <mutex>
+#include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 #define DORIAX_INIT \
@@ -203,6 +199,21 @@ namespace doriax {
         Failed
     };
 
+    // UI focus moves from keys and gamepads
+    enum class NavigationDirection{
+        NONE,
+        UP,
+        DOWN,
+        LEFT,
+        RIGHT,
+        NEXT,
+        PREVIOUS
+    };
+
+    /// Control engine properties and define defaults used across the whole project. `Engine` is
+    /// entirely static — never instantiated. It manages the scene stack, canvas size and scaling, the
+    /// update loop, platform queries, and all frame/input callback events.
+    /// https://docs.doriax.org/reference/classes/engine/
     class DORIAX_API Engine {
     public:
         // draw calls, instances and triangles submitted by the last systemDraw
@@ -239,6 +250,28 @@ namespace doriax {
         static bool ignoreEventsHandledByUI;
 
         static bool uiEventReceived;
+
+        // a d-pad or stick direction repeats while held
+        static NavigationDirection heldNavigation;
+        static double navigationRepeatTime;
+
+        // where each gamepad's left stick points, and whether it moves the UI focus
+        struct StickNavigation{
+            NavigationDirection direction;
+            bool captured;
+        };
+        static std::unordered_map<int, StickNavigation> stickNavigation;
+
+        // the key, or the gamepad button, holding a UI button down
+        struct SubmitSource{
+            bool held;
+            int gamepad; // -1 for the keyboard
+            int button;
+        };
+        static SubmitSource submitSource;
+
+        // keys and d-pad buttons whose press moved the UI focus, by gamepad (-1 for the keyboard)
+        static std::set<std::pair<int, int>> navigationSources;
 
         static uint64_t lastTime;
         static double updateTimeCount;
@@ -284,7 +317,17 @@ namespace doriax {
         static void beginCompositeFramebuffer();
         static void endCompositeFramebuffer();
         static void runFrame(bool draw);
-        
+
+        static Scene* getNavigationScene();
+        static bool navigateUI(NavigationDirection direction);
+        static bool holdNavigation(NavigationDirection direction);
+        static bool isNavigationHeld(NavigationDirection direction);
+        static bool updateStickNavigation(int gamepad);
+        static void releaseStick(int gamepad);
+        static void repeatNavigation(double dt);
+        static bool pressSubmit(int gamepad, int button, bool repeat);
+        static bool releaseSubmit(int gamepad, int button, bool click);
+
     public:
         class AsyncThreadScope {
         public:
@@ -299,76 +342,161 @@ namespace doriax {
         //virtual ~Engine();
         
         //-----Doriax config-----
+        /// Sets the main scene. Pass `nullptr` (C++) or `nil` (Lua) to clear the main scene.
         static void setScene(Scene* scene);
+        /// Returns the current main scene, or `nullptr`/`nil` if none is set.
         static Scene* getScene();
+        /// Renders an additional scene as a layer on top of the main scene. Commonly used for HUDs,
+        /// overlays, or pause menus.
         static void addSceneLayer(Scene* scene);
+        /// Adds a scene that runs for a single draw, then is automatically removed. Useful for rendering a
+        /// scene to a texture on demand, such as a thumbnail or a preview image. Passing `nullptr` has no
+        /// effect.
         static void executeSceneOnce(Scene* scene);
+        /// Removes a specific scene from the active scene stack. If it was queued with executeSceneOnce,
+        /// the pending one-shot execution is cancelled so the scene can be destroyed safely after this
+        /// method returns.
         static void removeScene(Scene* scene);
+        /// Removes all layered scenes. When `removeOneTimeScenes` is `true`, one-time scenes added via
+        /// executeSceneOnce are also removed.
         static void removeAllSceneLayers(bool removeOneTimeScenes);
+        /// Removes all scenes, including the main scene and all layers.
         static void removeAllScenes();
 
+        /// Returns `true` if the given scene is currently in the active scene stack.
         static bool isSceneRunning(Scene* scene);
+        /// Returns `true` while any scene queued with executeSceneOnce is still waiting to be drawn. Useful
+        /// when the draw loop only runs on demand: a renderer that skips idle frames must keep drawing
+        /// while this is `true`, or the queued scenes never render.
         static bool hasScenesToExecuteOnce();
+        /// Returns the scene set with setScene.
         static Scene* getMainScene();
+        /// Returns the top-most scene in the stack (the most recently added layer, or the main scene if no
+        /// layers exist).
         static Scene* getLastScene();
 
+        /// Pauses delivery of gameplay events (onUpdate, onFixedUpdate, input callbacks) without stopping
+        /// the render loop. The editor uses this when the project is not in play mode.
         static void pauseGameEvents(bool pause);
         
+        /// Logical canvas dimensions after scaling is applied. These may differ from preferredCanvasWidth
+        /// when a non-NATIVE scaling mode is active.
         static int getCanvasWidth();
+        /// Logical canvas dimensions after scaling is applied. These may differ from preferredCanvasWidth
+        /// when a non-NATIVE scaling mode is active.
         static int getCanvasHeight();
+        /// Sets the preferred logical canvas dimensions. The actual canvasWidth/canvasHeight reported at
+        /// runtime may differ depending on the active scalingMode. It applies immediately, also while a
+        /// scene runs: UI and auto-resized cameras follow the new size.
         static void setCanvasSize(int canvasWidth, int canvasHeight);
         
+        /// The dimensions originally passed to setCanvasSize, unaffected by scaling.
         static int getPreferredCanvasWidth();
+        /// The dimensions originally passed to setCanvasSize, unaffected by scaling.
         static int getPreferredCanvasHeight();
         
+        /// Returns the viewport rectangle calculated from canvas size, window size, and scaling mode.
         static Rect getViewRect();
         
+        /// Controls how the logical canvas is mapped to the physical window. See Scaling for each mode.
+        /// Like setCanvasSize, a change applies immediately to the running scenes.
         static void setScalingMode(Scaling scalingMode);
+        /// Controls how the logical canvas is mapped to the physical window. See Scaling for each mode.
+        /// Like setCanvasSize, a change applies immediately to the running scenes.
         static Scaling getScalingMode();
 
+        /// Controls automatic resizing of non-power-of-two textures on hardware that requires it. It
+        /// applies to textures loaded after it is set.
         static void setTextureStrategy(TextureStrategy textureStrategy);
+        /// Controls automatic resizing of non-power-of-two textures on hardware that requires it. It
+        /// applies to textures loaded after it is set.
         static TextureStrategy getTextureStrategy();
         
+        /// When `true`, receiving a touch event also fires the equivalent mouse event. Useful for cross-
+        /// platform testing.
         static void setCallMouseInTouchEvent(bool callMouseInTouchEvent);
+        /// When `true`, receiving a touch event also fires the equivalent mouse event. Useful for cross-
+        /// platform testing.
         static bool isCallMouseInTouchEvent();
 
+        /// When `true`, receiving a mouse event also fires the equivalent touch event.
         static void setCallTouchInMouseEvent(bool callTouchInMouseEvent);
+        /// When `true`, receiving a mouse event also fires the equivalent touch event.
         static bool isCallTouchInMouseEvent();
         
+        /// When `true` (default), angle parameters in the API expect degrees. Set to `false` to use radians
+        /// throughout.
         static void setUseDegrees(bool useDegrees);
+        /// When `true` (default), angle parameters in the API expect degrees. Set to `false` to use radians
+        /// throughout.
         static bool isUseDegrees();
 
+        /// When `true`, mouse move and scroll events are delivered even when the cursor is outside the
+        /// canvas bounds.
         static void setAllowEventsOutCanvas(bool allowEventsOutCanvas);
+        /// When `true`, mouse move and scroll events are delivered even when the cursor is outside the
+        /// canvas bounds.
         static bool isAllowEventsOutCanvas();
 
+        /// When `true`, gameplay input callbacks are skipped for events already consumed by a UI widget.
+        /// That covers pointer and touch events, and the keys, gamepad buttons, and left stick that move
+        /// and press the focused button.
         static void setIgnoreEventsHandledByUI(bool ignoreEventsHandledByUI);
+        /// When `true`, gameplay input callbacks are skipped for events already consumed by a UI widget.
+        /// That covers pointer and touch events, and the keys, gamepad buttons, and left stick that move
+        /// and press the focused button.
         static bool isIgnoreEventsHandledByUI();
 
+        /// Returns `true` inside an input callback when a UI widget consumed that event. With
+        /// ignoreEventsHandledByUI turned off, gameplay code can use it to skip UI clicks and menu keys.
         static bool isUIEventReceived();
+        static bool isTypingInUI(Scene* except = nullptr);
         
+        /// Same as updateTime but accepts the interval in milliseconds.
         static void setUpdateTimeMS(unsigned int updateTimeMS);
+        /// Fixed-update interval in seconds. Used by `onFixedUpdate` and the physics simulation step. Also
+        /// accepted in milliseconds via setUpdateTimeMS.
         static void setUpdateTime(float updateTime);
+        /// Fixed-update interval in seconds. Used by `onFixedUpdate` and the physics simulation step. Also
+        /// accepted in milliseconds via setUpdateTimeMS.
         static float getUpdateTime();
 
         // Interpolation alpha in [0,1) representing how far between the previous and the next
         // fixed-update step the current rendered frame is. Useful for visual interpolation of
         // physics-driven entities to remove temporal aliasing.
+        /// Value in `0, 1)` representing how far the current rendered frame is between the previous and
+        /// next fixed-update steps. Physics bodies are already drawn with it (see [PhysicsSystem
+        /// interpolation); use it to interpolate anything else you move from `onFixedUpdate`.
         static double getInterpolationAlpha();
 
         // Fixed steps still to run in this frame, the current one included (1 outside the fixed phase).
         static int getFixedStepsLeft();
 
+        /// Changes the OS mouse cursor shape. See CursorType.
         static void setMouseCursor(CursorType type);
+        /// Changes the OS mouse cursor shape. See CursorType.
         static CursorType getMouseCursor();
 
+        /// Sets how the mouse cursor behaves — a single state that covers both its visibility and whether
+        /// it is free, locked, or confined. See MouseMode for every value.
         static void setMouseMode(MouseMode mode);
+        /// Sets how the mouse cursor behaves — a single state that covers both its visibility and whether
+        /// it is free, locked, or confined. See MouseMode for every value.
         static MouseMode getMouseMode();
+        /// Sets the mouse position in logical canvas coordinates and updates `Input.getMousePosition()`.
         static void setMousePosition(float x, float y);
         
+        /// Returns the Platform the engine is currently running on.
         static Platform getPlatform();
+        /// Returns the active GraphicBackend.
         static GraphicBackend getGraphicBackend();
+        /// Returns `true` when any OpenGL backend (GLCORE, GLES3) is active.
         static bool isOpenGL();
+        /// Current frames-per-second estimate. Computed from the raw (unclamped) frame time, so it stays
+        /// accurate even on stalled frames where deltatime is clamped.
         static float getFramerate();
+        /// Time elapsed in seconds since the last draw frame. Multiply movement speeds by `deltatime`
+        /// inside `onUpdate` to make motion frame-rate independent.
         static float getDeltatime();
 
         static void beginFrameStats();
@@ -380,31 +508,59 @@ namespace doriax {
         static void setMaxDeltatime(float seconds);
 
         // Monotonic wall-clock time in seconds, independent of scene pause / update loop.
+        /// Monotonic wall-clock time in seconds, independent of scene pausing and update loop throttling.
         static double getSystemTime();
 
+        /// Enable background resource loading. When active, GPU resource creation must be committed on the
+        /// main thread via commitThreadQueue.
         static void setAsyncLoading(bool enable);
+        /// Enable background resource loading. When active, GPU resource creation must be committed on the
+        /// main thread via commitThreadQueue.
         static bool isAsyncLoading();
 
+        /// Used to safely create GPU resources from background threads:
         static void startAsyncThread();
+        /// Used to safely create GPU resources from background threads:
         static void commitThreadQueue();
+        /// Used to safely create GPU resources from background threads:
         static void endAsyncThread();
+        /// Used to safely create GPU resources from background threads:
         static bool isAsyncThread();
+        /// Returns `true` after the graphics surface is ready (after onViewLoaded fires).
         static bool isViewLoaded();
         // inside systemDraw(): scenes are updating, a stack must not be torn down
         static bool isFrameRunning();
 
+        /// Sets the maximum number of worker threads used for background asset loading.
         static void setMaxResourceLoadingThreads(size_t maxThreads);
+        /// Returns the number of resources still waiting to be loaded on background threads.
         static size_t getQueuedResourceCount();
 
+        /// Off-screen render target for the full frame output. When set, the engine renders to this
+        /// framebuffer instead of the window surface.
         static void setFramebuffer(Framebuffer* framebuffer);
+        /// Off-screen render target for the full frame output. When set, the engine renders to this
+        /// framebuffer instead of the window surface.
         static Framebuffer* getFramebuffer();
+        /// Fully clears the texture, texture-data, model, shader, sound, and font caches. This also
+        /// destroys pooled GPU textures and shaders, including entries that are still referenced elsewhere.
+        /// Use it for engine or graphics-view teardown, not routine level unloading.
         static void clearPools();
         // Drops pool entries no longer referenced (e.g. after scenes are destroyed on project switch)
+        /// Removes cache entries that are no longer referenced outside their pool while keeping resources
+        /// that active scenes or engine objects still own. Pending sound and decoded texture-data work is
+        /// allowed to finish before those caches are swept. Shader missing/failed state and custom-shader
+        /// registrations are also reset.
         static void clearUnusedPools();
 
+        /// Removes all registered callbacks from all engine events. When `includeLifecycle` is `false`,
+        /// lifecycle events such as `onViewLoaded` are preserved.
         static void clearAllSubscriptions(bool includeLifecycle);
         // Callbacks scripts left on a scene's components and physics events. Needed before the
         // code behind them goes away, like the editor unloading the project library
+        /// Removes the callbacks registered on a scene's components — Button `onPress`, UI pointer and
+        /// focus events, panel, scrollbar, text edit, sound, and action events. clearAllSubscriptions
+        /// covers the engine's own events; this one covers the per-component events.
         static void clearComponentSubscriptions(Scene* scene);
         static void removeSubscriptionsByTag(const std::string& substring);
 

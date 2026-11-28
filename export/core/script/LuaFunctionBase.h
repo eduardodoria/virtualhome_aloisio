@@ -15,6 +15,7 @@ namespace doriax{
     class Manifold2D;
     class Contact2D;
     class Body3D;
+    class Collider3D;
     class Contact3D;
     class CollideShapeResult3D;
     enum class AdMobFormat;
@@ -30,15 +31,20 @@ namespace doriax{
 
     private:
 
-        void store_function();
+        bool is_alive() const;
+        void store_function(lua_State *vm);
+        void copy_function(const LuaFunctionBase &other);
         void release();
 
     protected:
-        // the virtual machine and the registry reference to the function
+        // the main state (a coroutine can be collected) and the function registry reference
         lua_State *m_vm;
         int m_func;
         // of the state holding the reference, it can be closed and created again
         unsigned int m_generation;
+
+        // false when that state is closed or its stack can't grow, calling then does nothing
+        bool can_call(int args);
 
         // push the function from the registry
         void push_function(lua_State *vm, int func);
@@ -65,6 +71,7 @@ namespace doriax{
         void push_value(lua_State *vm, Contact2D o);
         void push_value(lua_State *vm, Manifold2D o);
         void push_value(lua_State *vm, Body3D o);
+        void push_value(lua_State *vm, Collider3D o);
         void push_value(lua_State *vm, Contact3D o);
         void push_value(lua_State *vm, CollideShapeResult3D o);
         void push_value(lua_State *vm, AdMobFormat o);

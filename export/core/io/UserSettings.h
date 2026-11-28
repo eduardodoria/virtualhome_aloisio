@@ -9,6 +9,10 @@
 #include "io/Data.h"
 
 namespace doriax {
+    /// A cross-platform key-value store for persistent user preferences. Values survive app restarts
+    /// and are stored in a platform-appropriate location (e.g. `SharedPreferences` on Android,
+    /// `NSUserDefaults` on iOS, a settings file on desktop platforms).
+    /// https://docs.doriax.org/reference/classes/usersettings/
     class DORIAX_API UserSettings {
     public:
 
@@ -36,6 +40,7 @@ namespace doriax {
         static void setStringForKey(const char* key, const std::string& value);
         static void setDataForKey(const char *key, Data& value);
 
+        /// Deletes a key and its associated value from persistent storage.
         static void removeKey(const char *key);
 
     };

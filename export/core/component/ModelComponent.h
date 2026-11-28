@@ -10,12 +10,19 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 
 namespace tinygltf {class Model;}
 
 namespace doriax{
 
     struct ObjModelData;
+
+    // A model track, pending while it waits for keys from its file
+    struct ModelTrack{
+        Entity entity = NULL_ENTITY;
+        bool pending = false;
+    };
 
     struct ModelSkinBinding{
         Entity mesh = NULL_ENTITY;
@@ -47,6 +54,8 @@ namespace doriax{
         std::map<std::string, int> morphNameMapping;
 
         std::vector<Entity> animations;
+        // Tracks by GLTF clip, node name and path
+        std::map<std::tuple<std::string, std::string, std::string>, ModelTrack> animationTracksMapping;
 
         std::string filename;
 

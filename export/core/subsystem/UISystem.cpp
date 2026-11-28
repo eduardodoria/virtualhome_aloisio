@@ -20,6 +20,17 @@ using namespace doriax;
 static constexpr float UI_DRAG_START_DISTANCE = 4.0f;
 static constexpr double UI_DOUBLE_CLICK_TIME = 0.3;
 
+// screen space, y grows down
+static Vector2 getNavigationAxis(NavigationDirection direction){
+    switch (direction){
+        case NavigationDirection::UP: return Vector2(0, -1);
+        case NavigationDirection::DOWN: return Vector2(0, 1);
+        case NavigationDirection::LEFT: return Vector2(-1, 0);
+        case NavigationDirection::RIGHT: return Vector2(1, 0);
+        default: return Vector2(0, 0);
+    }
+}
+
 UISystem::UISystem(Scene* scene): SubSystem(scene){
     signature.set(scene->getComponentId<UILayoutComponent>());
 
@@ -34,6 +45,11 @@ UISystem::UISystem(Scene* scene): SubSystem(scene){
     pointerDragging = false;
     pointerInternalGesture = false;
     lastClickTime = -1.0;
+
+    navigating = false;
+    navigationFocus = NULL_ENTITY;
+    submitButton = NULL_ENTITY;
+    focusRequest = 0;
 
     anchorReferenceWidth = 0;
     anchorReferenceHeight = 0;
@@ -619,13 +635,18 @@ static bool hasButtonTexture(const Texture& texture){
     return !texture.empty() && (!texture.getId().empty() || texture.isFramebuffer());
 }
 
+// keyboard and gamepad focus looks like a hover
+bool UISystem::isButtonHighlighted(const ButtonComponent& button, const UIComponent& ui) const{
+    return navigating ? (ui.focused && button.focusable) : button.hovered;
+}
+
 void UISystem::applyButtonVisual(Entity entity, ButtonComponent& button, UIComponent& ui, bool transition){
     const Texture* stateTexture = nullptr;
     if (button.disabled){
         stateTexture = &button.textureDisabled;
     }else if (button.pressed){
         stateTexture = &button.texturePressed;
-    }else if (button.hovered){
+    }else if (isButtonHighlighted(button, ui)){
         stateTexture = &button.textureHovered;
     }
 
@@ -642,6 +663,15 @@ void UISystem::applyButtonVisual(Entity entity, ButtonComponent& button, UICompo
     updateButtonTransition(0, entity, button, ui);
 }
 
+// a button still waiting for updateButton gets its look there
+void UISystem::refreshButtonVisual(Entity entity){
+    ButtonComponent* button = scene->findComponent<ButtonComponent>(entity);
+    UIComponent* ui = scene->findComponent<UIComponent>(entity);
+    if (button && ui && !button->needUpdateButton){
+        applyButtonVisual(entity, *button, *ui, true);
+    }
+}
+
 void UISystem::updateButtonTransition(double dt, Entity entity, ButtonComponent& button, UIComponent& ui){
     Vector4 targetColor = button.colorNormal;
     float targetScale = 1.0f;
@@ -651,7 +681,7 @@ void UISystem::updateButtonTransition(double dt, Entity entity, ButtonComponent&
     }else if (button.pressed){
         targetColor = button.colorPressed;
         targetScale = button.scalePressed;
-    }else if (button.hovered){
+    }else if (isButtonHighlighted(button, ui)){
         targetColor = button.colorHovered;
         targetScale = button.scaleHovered;
     }
@@ -1253,6 +1283,7 @@ bool UISystem::handleTextEditCharInput(TextEditComponent& textedit, TextComponen
 
     if (codepoint == '\x1b'){
         ui.focused = false;
+        hideVirtualKeyboard();
         ui.onLostFocus.call();
         textedit.needUpdateTextEdit = true;
         return true;
@@ -1627,7 +1658,7 @@ Rect UISystem::getAnchorReferenceRect(const UILayoutComponent& layout, const Tra
     Rect boxRect = Rect(0, 0, parentlayout->width, parentlayout->height);
 
     UIContainerComponent* parentcontainer = scene->findComponent<UIContainerComponent>(layoutParent);
-    if (parentcontainer){
+    if (parentcontainer && layout.containerBoxIndex >= 0){
         boxRect = parentcontainer->boxes[layout.containerBoxIndex].rect;
     }
 
@@ -2061,6 +2092,11 @@ void UISystem::update(double dt){
         return;
     }
 
+    // shown again by the next key or gamepad press, like in a removed scene
+    if (navigating && !hasNavigationFocus()){
+        setNavigating(false);
+    }
+
     // need to be ordered by Transform
     auto layouts = scene->getComponentArray<UILayoutComponent>();
 
@@ -2080,11 +2116,13 @@ void UISystem::update(double dt){
 
         if (signature.test(scene->getComponentId<Transform>())){
             Transform& transform = scene->getComponent<Transform>(entity);
+            // a hidden child gets no box, and its index from an earlier update may be a sibling's now
+            layout.containerBoxIndex = -1;
             Entity layoutParentEntity = findNearestLayoutParent(transform.parent);
             if (layoutParentEntity != NULL_ENTITY){
                 UILayoutComponent* parentlayout = scene->findComponent<UILayoutComponent>(layoutParentEntity);
                 UIContainerComponent* parentcontainer = scene->findComponent<UIContainerComponent>(layoutParentEntity);
-                if (parentcontainer && transform.visible){
+                if (parentcontainer && isVisibleInHierarchy(transform)){
                     if (parentcontainer->numBoxes < MAX_CONTAINER_BOXES){
                         layout.containerBoxIndex = parentcontainer->numBoxes;
                         if (!layout.usingAnchors){
@@ -2655,7 +2693,10 @@ bool UISystem::isTextEditFocused(){
     return false;
 }
 
+// presses only, a focus set before the scene runs stays
 void UISystem::resetButtonStates() {
+    submitButton = NULL_ENTITY;
+
     auto buttons = scene->getComponentArray<ButtonComponent>();
     for (int i = 0; i < buttons->size(); i++) {
         ButtonComponent& button = buttons->getComponentFromIndex(i);
@@ -2669,6 +2710,196 @@ void UISystem::resetButtonStates() {
             applyButtonVisual(entity, button, ui, false);
         }
     }
+}
+
+bool UISystem::isTextEditTyping(){
+    auto textedits = scene->getComponentArray<TextEditComponent>();
+    for (int i = 0; i < textedits->size(); i++){
+        Entity entity = textedits->getEntity(i);
+        UIComponent* ui = scene->findComponent<UIComponent>(entity);
+        Transform* transform = scene->findComponent<Transform>(entity);
+        if (ui && ui->focused && transform && isVisibleInHierarchy(*transform) && !textedits->getComponentFromIndex(i).disabled){
+            return true;
+        }
+    }
+    return false;
+}
+
+void UISystem::setNavigating(bool navigating){
+    if (this->navigating == navigating)
+        return;
+
+    this->navigating = navigating;
+
+    // the focused and the hovered buttons swap looks
+    auto buttons = scene->getComponentArray<ButtonComponent>();
+    for (int i = 0; i < buttons->size(); i++){
+        Entity entity = buttons->getEntity(i);
+        UIComponent* ui = scene->findComponent<UIComponent>(entity);
+        if (ui && (ui->focused || buttons->getComponentFromIndex(i).hovered)){
+            refreshButtonVisual(entity);
+        }
+    }
+}
+
+// runs user callbacks, which can invalidate component references
+void UISystem::changeFocus(Entity entity, bool focused){
+    UIComponent* ui = scene->findComponent<UIComponent>(entity);
+    if (!ui || ui->focused == focused)
+        return;
+
+    ui->focused = focused;
+    refreshButtonVisual(entity);
+    if (TextEditComponent* textedit = scene->findComponent<TextEditComponent>(entity)){
+        textedit->needUpdateTextEdit = true;
+    }
+
+    if (focused){
+        ui->onGetFocus.call();
+    }else{
+        ui->onLostFocus.call();
+    }
+}
+
+// a field being typed in, in any scene, keeps it
+void UISystem::hideVirtualKeyboard(){
+    if (!Engine::isTypingInUI())
+        System::instance().hideVirtualKeyboard();
+}
+
+void UISystem::setFocus(Entity entity){
+    unsigned int request = ++focusRequest;
+
+    // keys and gamepads come back from a TextEdit to the button they left
+    if (!scene->findComponent<TextEditComponent>(entity)){
+        navigationFocus = isLiveUIEntity(entity) ? entity : NULL_ENTITY;
+        // before the callbacks, which can show it again
+        if (isTextEditTyping() && !Engine::isTypingInUI(scene))
+            System::instance().hideVirtualKeyboard();
+    }
+
+    std::vector<Entity> focusedEntities;
+    auto uis = scene->getComponentArray<UIComponent>();
+    for (int i = 0; i < uis->size(); i++){
+        Entity other = uis->getEntity(i);
+        if (other != entity && uis->getComponentFromIndex(i).focused){
+            focusedEntities.push_back(other);
+        }
+    }
+
+    // a focus callback that moves the focus itself wins
+    for (Entity other : focusedEntities){
+        changeFocus(other, false);
+        if (request != focusRequest)
+            return;
+    }
+
+    if (isLiveUIEntity(entity)){
+        changeFocus(entity, true);
+        if (request != focusRequest)
+            return;
+    }
+
+    setNavigating(navigationFocus != NULL_ENTITY && navigationFocus == entity);
+}
+
+void UISystem::hideFocus(){
+    setNavigating(false);
+}
+
+// an image clips its children inside its patch margins, to the bounds RenderSystem's scissor gets
+Rect UISystem::getImageClipRect(Entity image, const ImageComponent& img){
+    const UILayoutComponent& layout = scene->getComponent<UILayoutComponent>(image);
+    float width = std::max(0.0f, (float)layout.width - img.patchMarginLeft - img.patchMarginRight);
+    float height = std::max(0.0f, (float)layout.height - img.patchMarginTop - img.patchMarginBottom);
+
+    Rect inner(img.patchMarginLeft, img.patchMarginTop, width, height);
+    return transformRectToWorldAxisAligned(inner, scene->getComponent<Transform>(image).modelMatrix);
+}
+
+// the part of an enabled, visible button its parents don't clip, empty when none
+Rect UISystem::getButtonVisibleRect(Entity entity){
+    ButtonComponent* button = scene->findComponent<ButtonComponent>(entity);
+    UILayoutComponent* layout = scene->findComponent<UILayoutComponent>(entity);
+    if (!button || !layout || button->disabled || layout->ignoreEvents || !isLiveUIEntity(entity))
+        return Rect(0, 0, 0, 0);
+
+    Transform& transform = scene->getComponent<Transform>(entity);
+    if (!isVisibleInHierarchy(transform))
+        return Rect(0, 0, 0, 0);
+
+    // bounds of the drawn corners, so rotation and pivot count as in RenderSystem
+    Rect bounds = transformRectToWorldAxisAligned(Rect(0, 0, layout->width, layout->height), transform.modelMatrix);
+    float left = bounds.getX();
+    float top = bounds.getY();
+    float right = left + bounds.getWidth();
+    float bottom = top + bounds.getHeight();
+
+    // the scissor RenderSystem gives it: every image above it clips, up to an ignoreScissor
+    Entity current = entity;
+    while (!scene->getComponent<UILayoutComponent>(current).ignoreScissor){
+        Entity parent = scene->getComponent<Transform>(current).parent;
+        if (!scene->findComponent<UILayoutComponent>(parent) || !scene->findComponent<Transform>(parent))
+            break;
+
+        ImageComponent* img = scene->findComponent<ImageComponent>(parent);
+        if (img && !scene->findComponent<ButtonComponent>(parent)){
+            Rect clip = getImageClipRect(parent, *img);
+            left = std::max(left, clip.getX());
+            top = std::max(top, clip.getY());
+            right = std::min(right, clip.getX() + clip.getWidth());
+            bottom = std::min(bottom, clip.getY() + clip.getHeight());
+        }
+
+        current = parent;
+    }
+
+    if (right <= left || bottom <= top)
+        return Rect(0, 0, 0, 0);
+
+    return Rect(left, top, right - left, bottom - top);
+}
+
+bool UISystem::isNavigationTarget(Entity entity){
+    ButtonComponent* button = scene->findComponent<ButtonComponent>(entity);
+    return button && button->focusable && getButtonVisibleRect(entity).getWidth() > 0;
+}
+
+// focusable buttons by the centers of their visible parts, in reading order
+std::vector<std::pair<Entity, Vector2>> UISystem::getNavigationTargets(){
+    std::vector<std::pair<Entity, Vector2>> targets;
+
+    auto buttons = scene->getComponentArray<ButtonComponent>();
+    for (int i = 0; i < buttons->size(); i++){
+        Entity entity = buttons->getEntity(i);
+        Rect rect = getButtonVisibleRect(entity);
+
+        if (buttons->getComponentFromIndex(i).focusable && rect.getWidth() > 0){
+            targets.push_back({entity, Vector2(rect.getX() + rect.getWidth() / 2, rect.getY() + rect.getHeight() / 2)});
+        }
+    }
+
+    std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b){
+        return (a.second.y != b.second.y) ? (a.second.y < b.second.y) : (a.second.x < b.second.x);
+    });
+
+    return targets;
+}
+
+bool UISystem::hasNavigationTargets(){
+    auto buttons = scene->getComponentArray<ButtonComponent>();
+    for (int i = 0; i < buttons->size(); i++){
+        if (isNavigationTarget(buttons->getEntity(i)))
+            return true;
+    }
+    return false;
+}
+
+// on a button that shows, even if disabled or clipped for now
+bool UISystem::hasNavigationFocus() const {
+    const ButtonComponent* button = scene->findComponent<ButtonComponent>(navigationFocus);
+    const Transform* transform = scene->findComponent<Transform>(navigationFocus);
+    return button && button->focusable && transform && isVisibleInHierarchy(*transform);
 }
 
 bool UISystem::eventOnCharInput(wchar_t input){
@@ -2724,6 +2955,105 @@ bool UISystem::eventOnKeyDown(int key, bool repeat, int mods){
     return false;
 }
 
+bool UISystem::eventOnNavigate(NavigationDirection direction){
+    if (isTextEditTyping())
+        return false;
+
+    // the input stays with gameplay without a focus
+    if (!hasNavigationFocus())
+        return false;
+
+    std::vector<std::pair<Entity, Vector2>> targets = getNavigationTargets();
+    if (targets.empty())
+        return false;
+
+    auto current = std::find_if(targets.begin(), targets.end(), [this](const auto& target){
+        return target.first == navigationFocus;
+    });
+
+    // the first press only shows where the focus is
+    if (!navigating || current == targets.end()){
+        setFocus((current != targets.end()) ? current->first : targets.front().first);
+        return true;
+    }
+
+    Entity next = NULL_ENTITY;
+    if (direction == NavigationDirection::NEXT || direction == NavigationDirection::PREVIOUS){
+        size_t index = current - targets.begin();
+        size_t step = (direction == NavigationDirection::NEXT) ? 1 : targets.size() - 1;
+        next = targets[(index + step) % targets.size()].first;
+    }else{
+        // closer and better aligned buttons score higher
+        Vector2 axis = getNavigationAxis(direction);
+        float bestScore = 0;
+        for (const auto& target : targets){
+            Vector2 offset = target.second - current->second;
+            float along = offset.dotProduct(axis);
+            float score = (along > 0) ? along / offset.squaredLength() : 0;
+            if (score > bestScore){
+                bestScore = score;
+                next = target.first;
+            }
+        }
+    }
+
+    if (next != NULL_ENTITY){
+        setFocus(next);
+    }
+
+    return true;
+}
+
+bool UISystem::eventOnSubmitDown(){
+    // a press whose release never got here, like one held through a scene switch
+    releaseSubmit(false);
+
+    if (!navigating || isTextEditTyping() || !isNavigationTarget(navigationFocus))
+        return false;
+
+    ButtonComponent& button = scene->getComponent<ButtonComponent>(navigationFocus);
+    UIComponent& ui = scene->getComponent<UIComponent>(navigationFocus);
+    submitButton = navigationFocus;
+    button.pressed = true;
+    applyButtonVisual(navigationFocus, button, ui, true);
+    button.onPress.call();
+    return true;
+}
+
+bool UISystem::eventOnSubmitUp(){
+    return releaseSubmit(true);
+}
+
+bool UISystem::eventOnSubmitCancel(){
+    return releaseSubmit(false);
+}
+
+bool UISystem::releaseSubmit(bool click){
+    Entity entity = submitButton;
+    if (entity == NULL_ENTITY)
+        return false;
+
+    submitButton = NULL_ENTITY;
+
+    ButtonComponent* button = scene->findComponent<ButtonComponent>(entity);
+    UIComponent* ui = scene->findComponent<UIComponent>(entity);
+    if (!button || !ui || !button->pressed)
+        return true;
+
+    button->pressed = false;
+    applyButtonVisual(entity, *button, *ui, true);
+    button->onRelease.call();
+
+    // it may be hidden, disabled or gone by now, onRelease included
+    ui = scene->findComponent<UIComponent>(entity);
+    UILayoutComponent* layout = scene->findComponent<UILayoutComponent>(entity);
+    if (click && ui && layout && getButtonVisibleRect(entity).getWidth() > 0){
+        ui->onClick.call(layout->width / 2.0f, layout->height / 2.0f);
+    }
+
+    return true;
+}
+
 bool UISystem::isLiveUIEntity(Entity entity) const {
     if (entity == NULL_ENTITY || !scene->isEntityCreated(entity))
         return false;
@@ -2737,9 +3067,19 @@ bool UISystem::isLiveUIEntity(Entity entity, Signature signature) const {
         && signature.test(scene->getComponentId<UIComponent>());
 }
 
+bool UISystem::isVisibleInHierarchy(const Transform& transform) const {
+    const Transform* current = &transform;
+    while (current){
+        if (!current->visible)
+            return false;
+        current = (current->parent != NULL_ENTITY) ? scene->findComponent<Transform>(current->parent) : nullptr;
+    }
+    return true;
+}
+
 // Entity must be a live UI entity. Every user callback here can create or destroy
 // entities, which invalidates the component references
-void UISystem::pointerDownOnUI(Entity entity, float x, float y){
+void UISystem::pointerDownOnUI(Entity entity, float x, float y, unsigned int request){
     Signature signature = scene->getSignature(entity);
     UIComponent* ui = scene->findComponent<UIComponent>(entity);
     ui->pointerMoved = false;
@@ -2789,7 +3129,7 @@ void UISystem::pointerDownOnUI(Entity entity, float x, float y){
             }
         }
     }else{
-        System::instance().hideVirtualKeyboard();
+        hideVirtualKeyboard();
     }
 
     if (signature.test(scene->getComponentId<ScrollbarComponent>())){
@@ -2885,6 +3225,15 @@ void UISystem::pointerDownOnUI(Entity entity, float x, float y){
     if (!ui)
         return;
 
+    // a focus callback that moves the focus itself wins, ending the typing if it took it away
+    if (request != focusRequest){
+        if (!ui->focused && textEditSelecting == entity){
+            textEditSelecting = NULL_ENTITY;
+            hideVirtualKeyboard();
+        }
+        return;
+    }
+
     if (!ui->focused){
         ui->focused = true;
         ui->onGetFocus.call();
@@ -2898,6 +3247,12 @@ void UISystem::pointerDownOnUI(Entity entity, float x, float y){
 }
 
 bool UISystem::eventOnPointerDown(float x, float y){
+    setNavigating(false);
+
+    // a click moves the focus but doesn't start it, decided before any callback runs
+    bool movesFocus = hasNavigationFocus();
+    unsigned int request = focusRequest;
+
     lastUIFromPointer = NULL_ENTITY;
     lastPanelFromPointer = NULL_ENTITY;
     lastPointerDownPos = Vector2(x, y);
@@ -2923,7 +3278,7 @@ bool UISystem::eventOnPointerDown(float x, float y){
         if (signature.test(scene->getComponentId<Transform>())){
             Transform& transform = scene->getComponent<Transform>(entity);
 
-            if (transform.visible){
+            if (isVisibleInHierarchy(transform)){
                 if (signature.test(scene->getComponentId<ImageComponent>())){
                     Rect uirect(transform.worldPosition.x, transform.worldPosition.y, layout->width * transform.worldScale.x, layout->height * transform.worldScale.y);
 
@@ -2945,7 +3300,7 @@ bool UISystem::eventOnPointerDown(float x, float y){
 
                 if (signature.test(scene->getComponentId<UIComponent>())){
                     UIComponent& ui = scene->getComponent<UIComponent>(entity);
-                    if (ui.focused){
+                    if (ui.focused && request == focusRequest){
                         ui.focused = false;
                         ui.onLostFocus.call();
                         if (scene->isEntityCreated(entity)){
@@ -2962,10 +3317,15 @@ bool UISystem::eventOnPointerDown(float x, float y){
     }
 
     if (isLiveUIEntity(lastUIFromPointer)){
-        pointerDownOnUI(lastUIFromPointer, x, y);
+        Entity entity = lastUIFromPointer;
+        pointerDownOnUI(entity, x, y, request);
+
+        if (movesFocus && request == focusRequest && isNavigationTarget(entity)){
+            navigationFocus = entity;
+        }
     }else{
         lastUIFromPointer = NULL_ENTITY;
-        System::instance().hideVirtualKeyboard();
+        hideVirtualKeyboard();
     }
 
     if (PanelComponent* panel = scene->findComponent<PanelComponent>(lastPanelFromPointer)){
@@ -3009,7 +3369,7 @@ bool UISystem::eventOnPointerUp(float x, float y){
         Transform* transform = scene->findComponent<Transform>(entity);
         UIComponent* ui = scene->findComponent<UIComponent>(entity);
 
-        if (transform->visible && signature.test(scene->getComponentId<ImageComponent>())){
+        if (isVisibleInHierarchy(*transform) && signature.test(scene->getComponentId<ImageComponent>())){
             Rect uirect(transform->worldPosition.x, transform->worldPosition.y, layout->width * transform->worldScale.x, layout->height * transform->worldScale.y);
 
             if (layout->panel != NULL_ENTITY){
@@ -3274,6 +3634,11 @@ void UISystem::pointerMoveOnUI(Entity entity, float x, float y, Vector2 pointerD
 }
 
 bool UISystem::eventOnPointerMove(float x, float y){
+    // a still pointer can keep sending its position, and the first one is no move
+    if (lastPointerPos != Vector2(-1, -1) && Vector2(x, y) != lastPointerPos){
+        setNavigating(false);
+    }
+
     auto layouts = scene->getComponentArray<UILayoutComponent>();
 
     CursorType cursor = CursorType::ARROW;
@@ -3287,7 +3652,7 @@ bool UISystem::eventOnPointerMove(float x, float y){
         if (signature.test(scene->getComponentId<Transform>())){
             Transform& transform = scene->getComponent<Transform>(entity);
 
-            if (transform.visible){
+            if (isVisibleInHierarchy(transform)){
                 if (signature.test(scene->getComponentId<ImageComponent>())){
                     Rect uirect(transform.worldPosition.x, transform.worldPosition.y, layout.width * transform.worldScale.x, layout.height * transform.worldScale.y);
 
@@ -3432,6 +3797,12 @@ void UISystem::onComponentRemoved(Entity entity, ComponentId componentId) {
         if (entity == lastUIFromClick) {
             lastUIFromClick = NULL_ENTITY;
             lastClickTime = -1.0;
+        }
+        if (entity == submitButton) {
+            submitButton = NULL_ENTITY;
+        }
+        if (entity == navigationFocus) {
+            navigationFocus = NULL_ENTITY;
         }
     }
 

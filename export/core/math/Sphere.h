@@ -13,6 +13,9 @@ namespace doriax{
     class AABB;
     class OBB;
 
+    /// A bounding sphere defined by a `center` point and a `radius`. Used for fast intersection tests
+    /// and as a coarse culling primitive.
+    /// https://docs.doriax.org/reference/classes/sphere/
     class DORIAX_API Sphere {
     public:
         Vector3 center;
@@ -26,16 +29,24 @@ namespace doriax{
         bool operator == (const Sphere& s);
         bool operator != (const Sphere& s);
 
+        /// Returns a human-readable string like `"Sphere(center=(0,0,0), radius=1)"`.
         std::string toString() const;
 
+        /// Returns `true` if `point` is inside (or on) the sphere.
         bool contains(const Vector3& point) const;
 
+        /// Overlap test against another sphere, AABB, OBB, plane, or a point.
         bool intersects(const Sphere& other) const;
+        /// Overlap test against another sphere, AABB, OBB, plane, or a point.
         bool intersects(const AABB& aabb) const;
+        /// Overlap test against another sphere, AABB, OBB, plane, or a point.
         bool intersects(const OBB& obb) const;
+        /// Overlap test against another sphere, AABB, OBB, plane, or a point.
         bool intersects(const Plane& plane) const;
+        /// Overlap test against another sphere, AABB, OBB, plane, or a point.
         bool intersects(const Vector3& v) const;
 
+        /// Expands this sphere to also enclose `other`.
         void merge(const Sphere& other);
 
         float surfaceArea() const;

@@ -13,6 +13,7 @@
 #include "subsystem/UISystem.h"
 #include "subsystem/ActionSystem.h"
 #include "subsystem/AudioSystem.h"
+#include "subsystem/NetworkSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "manager/BundleManager.h"
 #include "object/EntityHandle.h"
@@ -30,6 +31,8 @@ Scene::Scene(EntityPool defaultPool) : EntityRegistry(defaultPool) {
 
 void Scene::init(){
     registerSystem<ActionSystem>();
+    // moves entities too, before the render system resolves them
+    registerSystem<NetworkSystem>();
     registerSystem<MeshSystem>();
     registerSystem<UISystem>();
     registerSystem<RenderSystem>();
@@ -40,7 +43,9 @@ void Scene::init(){
     defaultCamera = NULL_ENTITY;
     viewCamera = NULL_ENTITY;
 
-    // All persistent scene configuration (background, SSAO/SSR, gravity, default shaders, ...)
+    needUpdateShaderParameterTable = true;
+
+    // All persistent scene configuration (background, GTAO/SSR, gravity, default shaders, ...)
     // defaults through the SceneSettings member; see SceneSettings.h.
     uiEventState = UIEventState::NOT_SET;
 }
@@ -53,6 +58,11 @@ Scene::~Scene(){
     // and a Lua wrapper collected after this would destroy its entity in it
     EntityHandle::forgetScene(this);
     destroy();
+    // destroy() also runs on view recreation, which keeps the framebuffers
+    auto cameras = getComponentArray<CameraComponent>();
+    for (size_t i = 0; i < cameras->size(); i++) {
+        delete cameras->getComponentFromIndex(i).framebuffer;
+    }
 }
 
 template<typename Component, typename Callback>
@@ -226,48 +236,197 @@ bool Scene::isDepthPrepassEnabled() const{
     return settings.depthPrepassEnabled;
 }
 
-void Scene::setSSAOEnabled(bool ssaoEnabled){
-    if (settings.ssaoEnabled != ssaoEnabled){
-        settings.ssaoEnabled = ssaoEnabled;
-        // toggling SSAO changes the mesh shader variant (USE_SSAO), so recompile
+void Scene::setGTAOEnabled(bool gtaoEnabled){
+    if (settings.gtaoEnabled != gtaoEnabled){
+        settings.gtaoEnabled = gtaoEnabled;
+        // toggling GTAO changes the mesh shader variant (USE_GTAO), so recompile
         getSystem<RenderSystem>()->needReloadMeshes();
     }
 }
 
-bool Scene::isSSAOEnabled() const{
-    return settings.ssaoEnabled;
+bool Scene::isGTAOEnabled() const{
+    return settings.gtaoEnabled;
 }
 
-void Scene::setSSAORadius(float radius){
-    settings.ssaoRadius = radius;
+void Scene::setGTAORadius(float radius){
+    settings.gtaoRadius = radius;
 }
 
-float Scene::getSSAORadius() const{
-    return settings.ssaoRadius;
+float Scene::getGTAORadius() const{
+    return settings.gtaoRadius;
 }
 
-void Scene::setSSAOIntensity(float intensity){
-    settings.ssaoIntensity = intensity;
+void Scene::setGTAOIntensity(float intensity){
+    settings.gtaoIntensity = intensity;
 }
 
-float Scene::getSSAOIntensity() const{
-    return settings.ssaoIntensity;
+float Scene::getGTAOIntensity() const{
+    return settings.gtaoIntensity;
 }
 
-void Scene::setSSAOBias(float bias){
-    settings.ssaoBias = bias;
+void Scene::setGTAOThinOccluders(float thinOccluders){
+    settings.gtaoThinOccluders = thinOccluders;
 }
 
-float Scene::getSSAOBias() const{
-    return settings.ssaoBias;
+float Scene::getGTAOThinOccluders() const{
+    return settings.gtaoThinOccluders;
 }
 
-void Scene::setSSAODebug(bool debug){
-    settings.ssaoDebug = debug;
+void Scene::setGTAOHalfResolution(bool halfResolution){
+    settings.gtaoHalfResolution = halfResolution;
 }
 
-bool Scene::isSSAODebug() const{
-    return settings.ssaoDebug;
+bool Scene::isGTAOHalfResolution() const{
+    return settings.gtaoHalfResolution;
+}
+
+void Scene::setGTAODebug(bool debug){
+    settings.gtaoDebug = debug;
+}
+
+bool Scene::isGTAODebug() const{
+    return settings.gtaoDebug;
+}
+
+void Scene::setShaderParameter(const std::string& collection, const std::string& name, const Vector4& value){
+    if (!ShaderParameters::checkKey(collection, name))
+        return;
+    ShaderUniforms::set(runtimeShaderParameters, ShaderParameters::getKey(collection, name), value);
+    needUpdateShaderParameterTable = true;
+}
+
+void Scene::setShaderParameter(const std::string& collection, const std::string& name, const Vector3& value){
+    setShaderParameter(collection, name, Vector4(value.x, value.y, value.z, 0.0f));
+}
+
+void Scene::setShaderParameter(const std::string& collection, const std::string& name, const Vector2& value){
+    setShaderParameter(collection, name, Vector4(value.x, value.y, 0.0f, 0.0f));
+}
+
+void Scene::setShaderParameter(const std::string& collection, const std::string& name, float value){
+    setShaderParameter(collection, name, Vector4(value, 0.0f, 0.0f, 0.0f));
+}
+
+Vector4 Scene::getShaderParameter(const std::string& collection, const std::string& name) const{
+    const std::string key = ShaderParameters::getKey(collection, name);
+    if (ShaderUniforms::has(runtimeShaderParameters, key))
+        return ShaderUniforms::get(runtimeShaderParameters, key);
+    return ShaderUniforms::get(settings.shaderParameters, key);
+}
+
+bool Scene::clearShaderParameter(const std::string& collection, const std::string& name){
+    if (!ShaderUniforms::remove(runtimeShaderParameters, ShaderParameters::getKey(collection, name)))
+        return false;
+    needUpdateShaderParameterTable = true;
+    return true;
+}
+
+void Scene::setShaderParameterDefaults(const ShaderUniformValues& values){
+    settings.shaderParameters = values;
+    needUpdateShaderParameterTable = true;
+}
+
+const ShaderUniformValues& Scene::getShaderParameterDefaults() const{
+    return settings.shaderParameters;
+}
+
+void Scene::resetRuntimeShaderParameters(){
+    runtimeShaderParameters.clear();
+    viewShaderParameters.clear();
+    mainViewShaderParameters.clear();
+    windProvider.reset();
+    needUpdateShaderParameterTable = true;
+}
+
+void Scene::setViewShaderParameter(Entity camera, const std::string& collection, const std::string& name, const Vector4& value){
+    if (!ShaderParameters::checkKey(collection, name))
+        return;
+    if (!findComponent<CameraComponent>(camera)){
+        Log::error("View shader parameter '%s.%s' needs a camera entity", collection.c_str(), name.c_str());
+        return;
+    }
+    ShaderUniforms::set(viewShaderParameters[camera], ShaderParameters::getKey(collection, name), value);
+}
+
+void Scene::setViewShaderParameter(Entity camera, const std::string& collection, const std::string& name, const Vector3& value){
+    setViewShaderParameter(camera, collection, name, Vector4(value.x, value.y, value.z, 0.0f));
+}
+
+void Scene::setViewShaderParameter(Entity camera, const std::string& collection, const std::string& name, const Vector2& value){
+    setViewShaderParameter(camera, collection, name, Vector4(value.x, value.y, 0.0f, 0.0f));
+}
+
+void Scene::setViewShaderParameter(Entity camera, const std::string& collection, const std::string& name, float value){
+    setViewShaderParameter(camera, collection, name, Vector4(value, 0.0f, 0.0f, 0.0f));
+}
+
+// what the camera's shaders read, as resolveViewShaderParameters orders it
+Vector4 Scene::getViewShaderParameter(Entity camera, const std::string& collection, const std::string& name) const{
+    const std::string key = ShaderParameters::getKey(collection, name);
+    auto runtime = viewShaderParameters.find(camera);
+    if (runtime != viewShaderParameters.end() && ShaderUniforms::has(runtime->second, key))
+        return ShaderUniforms::get(runtime->second, key);
+    if (camera != NULL_ENTITY && camera == getRenderCamera() && ShaderUniforms::has(mainViewShaderParameters, key))
+        return ShaderUniforms::get(mainViewShaderParameters, key);
+    if (const CameraComponent* cameraComponent = const_cast<Scene*>(this)->findComponent<CameraComponent>(camera))
+        return ShaderUniforms::get(cameraComponent->shaderParameters, key);
+    return Vector4::ZERO;
+}
+
+bool Scene::clearViewShaderParameter(Entity camera, const std::string& collection, const std::string& name){
+    auto runtime = viewShaderParameters.find(camera);
+    return runtime != viewShaderParameters.end() && ShaderUniforms::remove(runtime->second, ShaderParameters::getKey(collection, name));
+}
+
+void Scene::setMainViewShaderParameter(const std::string& collection, const std::string& name, const Vector4& value){
+    if (ShaderParameters::checkKey(collection, name))
+        ShaderUniforms::set(mainViewShaderParameters, ShaderParameters::getKey(collection, name), value);
+}
+
+void Scene::setMainViewShaderParameter(const std::string& collection, const std::string& name, const Vector3& value){
+    setMainViewShaderParameter(collection, name, Vector4(value.x, value.y, value.z, 0.0f));
+}
+
+void Scene::setMainViewShaderParameter(const std::string& collection, const std::string& name, const Vector2& value){
+    setMainViewShaderParameter(collection, name, Vector4(value.x, value.y, 0.0f, 0.0f));
+}
+
+void Scene::setMainViewShaderParameter(const std::string& collection, const std::string& name, float value){
+    setMainViewShaderParameter(collection, name, Vector4(value, 0.0f, 0.0f, 0.0f));
+}
+
+Vector4 Scene::getMainViewShaderParameter(const std::string& collection, const std::string& name) const{
+    return ShaderUniforms::get(mainViewShaderParameters, ShaderParameters::getKey(collection, name));
+}
+
+bool Scene::clearMainViewShaderParameter(const std::string& collection, const std::string& name){
+    return ShaderUniforms::remove(mainViewShaderParameters, ShaderParameters::getKey(collection, name));
+}
+
+void Scene::updateShaderParameters(double dt, bool paused){
+    windProvider.update(this, dt, paused);
+}
+
+const ShaderParameterTable& Scene::getShaderParameterTable(){
+    if (needUpdateShaderParameterTable){
+        shaderParameterTable.clear();
+        shaderParameterTable.apply(settings.shaderParameters);
+        shaderParameterTable.apply(runtimeShaderParameters);
+        needUpdateShaderParameterTable = false;
+    }
+    return shaderParameterTable;
+}
+
+// saved values, then the main view's for the render camera, then the camera's runtime ones
+void Scene::resolveViewShaderParameters(Entity camera, ShaderParameterTable& table){
+    table.clear();
+    if (CameraComponent* cameraComponent = findComponent<CameraComponent>(camera))
+        table.apply(cameraComponent->shaderParameters);
+    if (camera != NULL_ENTITY && camera == getRenderCamera())
+        table.apply(mainViewShaderParameters);
+    auto runtime = viewShaderParameters.find(camera);
+    if (runtime != viewShaderParameters.end())
+        table.apply(runtime->second);
 }
 
 void Scene::setSSREnabled(bool ssrEnabled){
@@ -328,6 +487,70 @@ void Scene::setSSRDebugMode(int mode){
 
 int Scene::getSSRDebugMode() const{
     return settings.ssrDebugMode;
+}
+
+void Scene::setBloomEnabled(bool bloomEnabled){
+    settings.bloomEnabled = bloomEnabled;
+}
+
+bool Scene::isBloomEnabled() const{
+    return settings.bloomEnabled;
+}
+
+void Scene::setBloomThreshold(float threshold){
+    settings.bloomThreshold = threshold;
+}
+
+float Scene::getBloomThreshold() const{
+    return settings.bloomThreshold;
+}
+
+void Scene::setBloomKnee(float knee){
+    settings.bloomKnee = knee;
+}
+
+float Scene::getBloomKnee() const{
+    return settings.bloomKnee;
+}
+
+void Scene::setBloomIntensity(float intensity){
+    settings.bloomIntensity = intensity;
+}
+
+float Scene::getBloomIntensity() const{
+    return settings.bloomIntensity;
+}
+
+void Scene::setBloomRadius(float radius){
+    settings.bloomRadius = radius;
+}
+
+float Scene::getBloomRadius() const{
+    return settings.bloomRadius;
+}
+
+void Scene::setHDREnabled(bool hdrEnabled){
+    settings.hdrEnabled = hdrEnabled;
+}
+
+bool Scene::isHDREnabled() const{
+    return settings.hdrEnabled;
+}
+
+void Scene::setExposure(float exposure){
+    settings.exposure = exposure;
+}
+
+float Scene::getExposure() const{
+    return settings.exposure;
+}
+
+void Scene::setToneMapping(ToneMapping toneMapping){
+    settings.toneMapping = toneMapping;
+}
+
+ToneMapping Scene::getToneMapping() const{
+    return settings.toneMapping;
 }
 
 void Scene::setFixedResolutionEnabled(bool fixedResolutionEnabled){
@@ -598,8 +821,10 @@ const ShaderUniformValues& Scene::getDefaultShaderUniforms(ShaderType type) cons
 
 void Scene::setDefaultShaderUniform(ShaderType type, const std::string& name, const Vector4& value){
     ShaderUniformValues* field = defaultShaderUniformsField(settings, type);
-    if (field && ShaderUniforms::set(*field, name, value))
-        getSystem<RenderSystem>()->needUpdateDefaultShaderUniforms(type);
+    if (!field)
+        return;
+    ShaderUniforms::set(*field, name, value);
+    getSystem<RenderSystem>()->needUpdateDefaultShaderUniforms(type);
 }
 
 void Scene::setDefaultShaderUniform(ShaderType type, const std::string& name, const Vector3& value){
@@ -627,8 +852,8 @@ bool Scene::removeDefaultShaderUniform(ShaderType type, const std::string& name)
     return true;
 }
 
-const ShaderUniformValues* Scene::getInheritedShaderUniforms(ShaderType type, const std::string& customShader) const{
-    if (!customShader.empty() || getDefaultCustomShader(type).empty())
+const ShaderUniformValues* Scene::getInheritedShaderUniforms(ShaderType type, const std::string& shader) const{
+    if (!shader.empty() || getDefaultCustomShader(type).empty())
         return nullptr;
 
     return &getDefaultShaderUniforms(type);
@@ -643,7 +868,8 @@ void Scene::setPostProcessPasses(const std::vector<PostProcessPass>& passes){
     bool sameChain = passes.size() == settings.postProcess.size();
     for (size_t i = 0; sameChain && i < passes.size(); i++){
         sameChain = passes[i].shader == settings.postProcess[i].shader &&
-                    passes[i].enabled == settings.postProcess[i].enabled;
+                    passes[i].enabled == settings.postProcess[i].enabled &&
+                    ShaderTextures::equals(passes[i].textures, settings.postProcess[i].textures);
     }
 
     settings.postProcess = passes;
@@ -661,8 +887,8 @@ void Scene::setPostProcessUniform(unsigned int index, const std::string& name, c
         return;
     }
 
-    if (ShaderUniforms::set(settings.postProcess[index].uniforms, name, value))
-        getSystem<RenderSystem>()->needUpdatePostProcessUniforms();
+    ShaderUniforms::set(settings.postProcess[index].uniforms, name, value);
+    getSystem<RenderSystem>()->needUpdatePostProcessUniforms();
 }
 
 void Scene::setPostProcessUniform(unsigned int index, const std::string& name, const Vector3& value){
@@ -693,6 +919,23 @@ bool Scene::removePostProcessUniform(unsigned int index, const std::string& name
 
     getSystem<RenderSystem>()->needUpdatePostProcessUniforms();
     return true;
+}
+
+void Scene::setPostProcessTexture(unsigned int index, const std::string& name, const Texture& texture){
+    if (index >= settings.postProcess.size()){
+        Log::error("Post-process pass %u does not exist, cannot set texture '%s'", index, name.c_str());
+        return;
+    }
+
+    ShaderTextures::set(settings.postProcess[index].textures, name, texture);
+    getSystem<RenderSystem>()->needReloadPostProcess();
+}
+
+Texture Scene::getPostProcessTexture(unsigned int index, const std::string& name) const{
+    if (index >= settings.postProcess.size())
+        return Texture();
+
+    return ShaderTextures::get(settings.postProcess[index].textures, name);
 }
 
 void Scene::setPostProcessPassEnabled(unsigned int index, bool enabled){
@@ -761,6 +1004,12 @@ void Scene::load(){
             pair.second->load();
         }
     }
+}
+
+void Scene::prepareScripts(){
+    getSystem<MeshSystem>()->prepareSpriteBounds();
+    getSystem<RenderSystem>()->updateTransforms();
+    getSystem<RenderSystem>()->updateWorldBounds();
 }
 
 void Scene::destroy(){

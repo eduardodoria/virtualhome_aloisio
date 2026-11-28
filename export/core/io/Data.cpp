@@ -9,7 +9,9 @@
 
 #include "Data.h"
 #include "ResourcePack.h"
+#include "Log.h"
 
+#include <new>
 #include <string.h>
 #include <vector>
 
@@ -19,30 +21,45 @@ Data::Data(): dataPtr(NULL), dataLength(0), offset(0), dataOwned(false) {
 
 }
 
+// the data stays empty when there is no memory
+bool Data::allocate(unsigned int aLength) {
+    dataPtr = new (std::nothrow) unsigned char[aLength];
+    dataOwned = dataPtr != NULL;
+    dataLength = dataOwned ? aLength : 0;
+    return dataOwned;
+}
+
 Data::Data(unsigned char *aData, unsigned int aDataLength, bool aCopy, bool aTakeOwnership): Data(){
     open(aData, aDataLength, aCopy, aTakeOwnership);
 }
 
 Data::Data(const char *aFilename): Data(){
-    open(aFilename);
+    if (open(aFilename) != FileErrors::FILEDATA_OK)
+        Log::error("Can't open file: %s", aFilename ? aFilename : "(nil)");
 }
 
-Data::Data(const Data& d){
-    this->dataLength = d.dataLength;
-    this->offset = d.offset;
-    this->dataOwned = d.dataOwned;
-
-    this->dataPtr = new unsigned char[this->dataLength];
-    memcpy(this->dataPtr, d.dataPtr, this->dataLength);
+Data::Data(const Data& d): Data(){
+    *this = d;
 }
 
 Data& Data::operator = (const Data& d){
-    this->dataLength = d.dataLength;
-    this->offset = d.offset;
-    this->dataOwned = d.dataOwned;
+    if (this == &d)
+        return *this;
 
-    this->dataPtr = new unsigned char[this->dataLength];
-    memcpy(this->dataPtr, d.dataPtr, this->dataLength);
+    // freed after the copy, d can be a view of this buffer
+    unsigned char* oldPtr = dataOwned ? dataPtr : NULL;
+    dataPtr = NULL;
+    dataLength = 0;
+    dataOwned = false;
+    offset = 0;
+
+    // a copy always owns its buffer
+    if (d.dataPtr && allocate(d.dataLength)) {
+        memcpy(dataPtr, d.dataPtr, dataLength);
+        offset = d.offset;
+    }
+
+    delete[] oldPtr;
 
     return *this;
 }
@@ -53,10 +70,11 @@ Data::~Data() {
 }
 
 unsigned int Data::read(unsigned char *aDst, unsigned int aBytes) {
-    if (offset + aBytes >= dataLength)
+    if (aBytes > dataLength - offset)
         aBytes = dataLength - offset;
 
-    memcpy(aDst, dataPtr + offset, aBytes);
+    if (aBytes > 0)
+        memcpy(aDst, dataPtr + offset, aBytes);
     offset += aBytes;
 
     return aBytes;
@@ -66,8 +84,10 @@ unsigned int Data::write(unsigned char *aSrc, unsigned int aBytes) {
     if (dataLength > 0 || offset > 0)
         return 0;
 
-    dataLength = aBytes;
-    dataPtr = (unsigned char*)malloc(aBytes);
+    if (dataOwned)
+        delete[] dataPtr;
+    if (!allocate(aBytes))
+        return 0;
     memcpy(dataPtr + offset, aSrc, aBytes);
     offset += aBytes;
 
@@ -83,8 +103,8 @@ void Data::seek(int aOffset) {
         offset = aOffset;
     else
         offset = dataLength + aOffset;
-    if (offset > dataLength-1)
-        offset = dataLength-1;
+    if (offset > dataLength)
+        offset = aOffset >= 0 ? dataLength : 0;
 }
 
 unsigned int Data::pos() {
@@ -104,18 +124,15 @@ unsigned int Data::open(unsigned char *aData, unsigned int aDataLength, bool aCo
     dataPtr = 0;
     offset = 0;
 
-    dataLength = aDataLength;
-
     if (aCopy)
     {
-        dataOwned = true;
-        dataPtr = new unsigned char[aDataLength];
-        if (dataPtr == NULL)
+        if (!allocate(aDataLength))
             return FileErrors::OUT_OF_MEMORY;
         memcpy(dataPtr, aData, aDataLength);
         return FileErrors::FILEDATA_OK;
     }
 
+    dataLength = aDataLength;
     dataPtr = aData;
     dataOwned = aTakeOwnership;
     return FileErrors::FILEDATA_OK;
@@ -133,13 +150,10 @@ unsigned int Data::open(const char *aFilename) {
 
     std::vector<unsigned char> packedData;
     if (ResourcePack::read(aFilename, packedData)) {
-        dataLength = static_cast<unsigned int>(packedData.size());
-        dataPtr = new unsigned char[dataLength];
-        if (dataPtr == NULL)
+        if (!allocate(static_cast<unsigned int>(packedData.size())))
             return FileErrors::OUT_OF_MEMORY;
         if (dataLength > 0)
             memcpy(dataPtr, packedData.data(), dataLength);
-        dataOwned = true;
         return FileErrors::FILEDATA_OK;
     }
 
@@ -148,27 +162,21 @@ unsigned int Data::open(const char *aFilename) {
     if (res != 0)
         return res;
 
-    dataLength = df.length();
-    dataPtr = new unsigned char[dataLength];
-    if (dataPtr == NULL)
-        return FileErrors::OUT_OF_MEMORY;
-    df.read(dataPtr, dataLength);
-    dataOwned = true;
-    return FileErrors::FILEDATA_OK;
+    return open(&df);
 }
 
 unsigned int Data::open(File *aFile) {
+    if (!aFile || !aFile->getFilePtr())
+        return FileErrors::INVALID_PARAMETER;
+
     if (dataOwned)
         delete[] dataPtr;
     dataPtr = 0;
     offset = 0;
 
-    dataLength = aFile->length();
-    dataPtr = new unsigned char[dataLength];
-    if (dataPtr == NULL)
+    if (!allocate(aFile->length()))
         return FileErrors::OUT_OF_MEMORY;
-    aFile->read(dataPtr, dataLength);
-    dataOwned = true;
+    dataLength = aFile->read(dataPtr, dataLength);
     return FileErrors::FILEDATA_OK;
 }
 

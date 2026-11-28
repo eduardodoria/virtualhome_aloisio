@@ -96,10 +96,7 @@ Vector3 Object::getWorldScale() const{
 
 void Object::setVisible(bool visible){
     Transform& transform = getComponent<Transform>();
-    if (transform.visible != visible){
-        transform.visible = visible;
-        transform.needUpdateChildVisibility = true;
-    }
+    transform.visible = visible;
 }
 
 bool Object::isVisible() const{
@@ -107,9 +104,9 @@ bool Object::isVisible() const{
     return transform.visible;
 }
 
-void Object::setVisibleOnly(bool visible){
+bool Object::isVisibleInHierarchy() const{
     Transform& transform = getComponent<Transform>();
-    transform.visible = visible;
+    return transform.visibleInHierarchy;
 }
 
 void Object::setBillboard(bool billboard, bool fake, bool cylindrical){
@@ -270,6 +267,15 @@ Body3D Object::getBody3D(){
 
 void Object::removeBody3D(){
     scene->getSystem<PhysicsSystem>()->removeBody3D(entity);
+}
+
+Character3D Object::getCharacter3D(){
+    scene->getSystem<PhysicsSystem>()->createCharacter3D(entity);
+    return Character3D(scene, entity);
+}
+
+void Object::removeCharacter3D(){
+    scene->getSystem<PhysicsSystem>()->removeCharacter3D(entity);
 }
 #endif
 

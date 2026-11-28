@@ -17,6 +17,12 @@ namespace doriax {
     class DORIAX_API File: public FileData {
     protected:
         FILE *fileHandle;
+        bool modified;
+        bool writing;
+        bool seekable;
+
+        void syncWritten();
+        void setWriting(bool value);
 
     public:
 
@@ -24,8 +30,9 @@ namespace doriax {
         File(FILE *fp);
         File(const char *aFilename, bool write = false);
 
-        File(const File& f);
-        File& operator = ( const File& f );
+        // owns the handle
+        File(const File& f) = delete;
+        File& operator = ( const File& f ) = delete;
 
         virtual ~File();
 

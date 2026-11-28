@@ -10,6 +10,10 @@
 #include <utility>
 
 namespace doriax{
+    /// The base class for all high-level Doriax objects that wrap an ECS entity. `EntityHandle` stores
+    /// a reference to its owning `Scene` and its `Entity` identifier, giving C++ and Lua code a
+    /// convenient handle to a scene entity without having to interact with the raw ECS API.
+    /// https://docs.doriax.org/reference/classes/entityhandle/
     class DORIAX_API EntityHandle{
 
     protected:
@@ -29,13 +33,26 @@ namespace doriax{
         EntityHandle(EntityHandle&& rhs) noexcept;
         EntityHandle& operator=(EntityHandle&& rhs) noexcept;
 
+        /// Returns a pointer to the owning Scene.
         Scene* getScene() const;
+        /// Returns the raw ECS entity identifier. Use this when interfacing with the low-level
+        /// EntityManager or EntityRegistry APIs.
         Entity getEntity() const;
 
+        /// Human-readable tag for this entity. Used by the editor to display entities in the scene
+        /// hierarchy, and can be used in game code for debugging or lookup.
         void setName(const std::string& name);
+        /// Human-readable tag for this entity. Used by the editor to display entities in the scene
+        /// hierarchy, and can be used in game code for debugging or lookup.
         std::string getName() const;
 
+        /// Whether this handle owns its entity. When `true`, the entity is destroyed (and any sub-resources
+        /// it set up are cleared) when the handle is destroyed. Set it to `false` to detach the handle from
+        /// the entity's lifetime.
         bool isEntityOwned() const;
+        /// Whether this handle owns its entity. When `true`, the entity is destroyed (and any sub-resources
+        /// it set up are cleared) when the handle is destroyed. Set it to `false` to detach the handle from
+        /// the entity's lifetime.
         void setEntityOwned(bool entityOwned);
 
         // By a deleted scene, so its owning handles stop destroying entities in it

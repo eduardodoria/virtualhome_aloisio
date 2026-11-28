@@ -22,6 +22,7 @@
 #include "component/ReflectionProbeComponent.h"
 #include "component/WaterComponent.h"
 #include "component/WaterExclusionComponent.h"
+#include "component/NetworkComponent.h"
 #include "component/ImageComponent.h"
 #include "component/UILayoutComponent.h"
 #include "component/UIContainerComponent.h"
@@ -64,6 +65,7 @@
 #include "component/Joint2DComponent.h"
 #include "component/Body3DComponent.h"
 #include "component/Joint3DComponent.h"
+#include "component/Character3DComponent.h"
 #include "component/InstancedMeshComponent.h"
 #include "component/BundleComponent.h"
 

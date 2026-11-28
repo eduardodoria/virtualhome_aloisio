@@ -51,25 +51,30 @@ static int appendShape3D(Body3DComponent& body){
     return static_cast<int>(index);
 }
 
-Body3D::Body3D(Scene* scene, Entity entity): EntityHandle(scene, entity){
+Body3D::Body3D(Scene* scene, Entity entity): Collider3D(scene, entity){
 }
 
 Body3D::~Body3D(){
 }
 
-Body3D::Body3D(const Body3D& rhs): EntityHandle(rhs){
+Body3D::Body3D(const Body3D& rhs): Collider3D(rhs){
 }
 
 Body3D& Body3D::operator=(const Body3D& rhs){
-    EntityHandle::operator = (rhs);
+    Collider3D::operator = (rhs);
 
     return *this;
 }
 
 void Body3D::checkBody(const Body3DComponent& body) const{
     if (body.body.IsInvalid()){
-        Log::error("Body3D is not loaded");
-        throw std::runtime_error("Body3D is not loaded");
+        // a script's init runs before the scene's first load
+        scene->getSystem<PhysicsSystem>()->loadAndPlaceBody3D(entity);
+
+        if (body.body.IsInvalid()){
+            Log::error("Body3D is not loaded");
+            throw std::runtime_error("Body3D is not loaded");
+        }
     }
 }
 
@@ -109,10 +114,6 @@ JPH::Body* Body3D::getJoltBodyNoLock() const{
     Body3DComponent& body = getComponent<Body3DComponent>();
 
     return getBodyLockInterface().TryGetBody(body.body);
-}
-
-Object Body3D::getAttachedObject(){
-    return Object(scene, entity);
 }
 
 void Body3D::load(){
@@ -379,6 +380,52 @@ float Body3D::getShapeDensity(size_t index) const{
     return 0;
 }
 
+void Body3D::setShapeBitsPerSample(size_t index, unsigned int bitsPerSample){
+    Body3DComponent& body = getComponent<Body3DComponent>();
+
+    if (index < body.numShapes){
+        body.shapes[index].bitsPerSample = bitsPerSample;
+        body.needUpdateShapes = true;
+    }else{
+        Log::error("Cannot find shape %zu of body", index);
+    }
+}
+
+unsigned int Body3D::getShapeBitsPerSample(size_t index) const{
+    Body3DComponent& body = getComponent<Body3DComponent>();
+
+    if (index < body.numShapes){
+        return body.shapes[index].bitsPerSample;
+    }else{
+        Log::error("Cannot find shape %zu of body", index);
+    }
+
+    return 0;
+}
+
+void Body3D::setShapeBuildQuality(size_t index, Shape3DBuildQuality buildQuality){
+    Body3DComponent& body = getComponent<Body3DComponent>();
+
+    if (index < body.numShapes){
+        body.shapes[index].buildQuality = buildQuality;
+        body.needUpdateShapes = true;
+    }else{
+        Log::error("Cannot find shape %zu of body", index);
+    }
+}
+
+Shape3DBuildQuality Body3D::getShapeBuildQuality(size_t index) const{
+    Body3DComponent& body = getComponent<Body3DComponent>();
+
+    if (index < body.numShapes){
+        return body.shapes[index].buildQuality;
+    }else{
+        Log::error("Cannot find shape %zu of body", index);
+    }
+
+    return Shape3DBuildQuality::FAVOR_RUNTIME_PERFORMANCE;
+}
+
 void Body3D::setType(BodyType type){
     Body3DComponent& body = getComponent<Body3DComponent>();
 
@@ -515,17 +562,30 @@ void Body3D::setAllowedDOFs(bool translationX, bool translationY, bool translati
 }
 
 float Body3D::getMass() const{
-    Body3DComponent& body = getComponent<Body3DComponent>();
+    const JPH::Body& jbody = getJoltBody();
 
-    checkBody(body);
-    return getBodyInterface().GetShape(body.body)->GetMassProperties().mMass;
+    const JPH::MotionProperties* motionProperties = jbody.GetMotionPropertiesUnchecked();
+    if (motionProperties && motionProperties->GetInverseMassUnchecked() > 0.0f){
+        return 1.0f / motionProperties->GetInverseMassUnchecked();
+    }
+
+    return jbody.GetShape()->GetMassProperties().mMass;
 }
 
 void Body3D::setMass(float mass){
-    JPH::Body& jbody = getJoltBodyWrite();
-    JPH::MassProperties massProperties = jbody.GetShape()->GetMassProperties();
-    massProperties.mMass = mass;
-    jbody.GetMotionProperties()->SetMassProperties(jbody.GetMotionProperties()->GetAllowedDOFs(), massProperties);
+    if (mass <= 0.0f){
+        Log::error("Body3D mass must be greater than zero");
+        return;
+    }
+
+    JPH::MotionProperties* motionProperties = getJoltBodyWrite().GetMotionPropertiesUnchecked();
+    if (!motionProperties || motionProperties->GetInverseMassUnchecked() == 0.0f){
+        Log::warn("Cannot set the mass of a static body or one with locked translation");
+        return;
+    }
+
+    // scales the inertia too
+    motionProperties->ScaleToMass(mass);
 }
 
 void Body3D::setOverrideMassAndInertia(Vector3 solidBoxSize, float solidBoxDensity){
@@ -645,11 +705,17 @@ void Body3D::setCollisionGroupID(uint32_t group){
 }
 
 bool Body3D::isAllowSleeping() const{
-    return getJoltBody().GetAllowSleeping();
+    const JPH::Body& jbody = getJoltBody();
+
+    return jbody.IsStatic() || jbody.GetAllowSleeping();
 }
 
 void Body3D::setAllowSleeping(bool allowSleeping){
-    getJoltBodyWrite().SetAllowSleeping(allowSleeping);
+    JPH::Body& jbody = getJoltBodyWrite();
+
+    if (!jbody.IsStatic()){
+        jbody.SetAllowSleeping(allowSleeping);
+    }
 }
 
 float Body3D::getFriction() const{
@@ -741,7 +807,11 @@ void Body3D::setLinearVelocity(Vector3 linearVelocity){
 }
 
 void Body3D::setLinearVelocityClamped(Vector3 linearVelocity){
-    getJoltBodyWrite().SetLinearVelocityClamped(JPH::Vec3(linearVelocity.x, linearVelocity.y, linearVelocity.z));
+    JPH::Body& jbody = getJoltBodyWrite();
+
+    if (!jbody.IsStatic()){
+        jbody.SetLinearVelocityClamped(JPH::Vec3(linearVelocity.x, linearVelocity.y, linearVelocity.z));
+    }
 }
 
 Vector3 Body3D::getAngularVelocity() const{
@@ -761,7 +831,11 @@ void Body3D::setAngularVelocity(Vector3 angularVelocity){
 }
 
 void Body3D::setAngularVelocityClamped(Vector3 angularVelocity){
-    getJoltBodyWrite().SetAngularVelocityClamped(JPH::Vec3(angularVelocity.x, angularVelocity.y, angularVelocity.z));
+    JPH::Body& jbody = getJoltBodyWrite();
+
+    if (!jbody.IsStatic()){
+        jbody.SetAngularVelocityClamped(JPH::Vec3(angularVelocity.x, angularVelocity.y, angularVelocity.z));
+    }
 }
 
 Vector3 Body3D::getPointVelocityCOM(Vector3 pointRelativeToCOM) const{
@@ -780,22 +854,31 @@ Vector3 Body3D::getPointVelocity(Vector3 point) const{
 }
 
 Vector3 Body3D::getAccumulatedForce() const{
-    JPH::Vec3 vec = getJoltBody().GetAccumulatedForce();
+    const JPH::Body& jbody = getJoltBody();
+    if (!jbody.IsDynamic()){
+        return Vector3::ZERO;
+    }
+
+    JPH::Vec3 vec = jbody.GetAccumulatedForce();
 
     return Vector3(vec.GetX(), vec.GetY(), vec.GetZ());
 }
 
 Vector3 Body3D::getAccumulatedTorque() const{
-    JPH::Vec3 vec = getJoltBody().GetAccumulatedTorque();
+    const JPH::Body& jbody = getJoltBody();
+    if (!jbody.IsDynamic()){
+        return Vector3::ZERO;
+    }
+
+    JPH::Vec3 vec = jbody.GetAccumulatedTorque();
 
     return Vector3(vec.GetX(), vec.GetY(), vec.GetZ());
 }
 
 Matrix4 Body3D::getInverseInertia() const{
-    Body3DComponent& body = getComponent<Body3DComponent>();
-
-    checkBody(body);
-    JPH::Mat44 mat = getBodyInterface().GetInverseInertia(body.body);
+    const JPH::Body& jbody = getJoltBody();
+    // zeros for static and kinematic bodies, like Jolt
+    JPH::Mat44 mat = jbody.IsDynamic() ? jbody.GetInverseInertia() : JPH::Mat44::sZero();
 
     Matrix4 retMat;
     for (int i = 0; i < 4; i++){
@@ -850,12 +933,42 @@ void Body3D::applyAngularImpulse(const Vector3& angularImpulse){
 bool Body3D::applyBuoyancyImpulse(const Vector3& surfacePosition, const Vector3& surfaceNormal, const float buoyancy, const float linearDrag, const float angularDrag, const Vector3& fluidVelocity, const Vector3& gravity, const float deltaTime){
     Body3DComponent& body = getComponent<Body3DComponent>();
 
-    JPH::Vec3 surPos = JPH::Vec3(surfacePosition.x, surfacePosition.y, surfacePosition.z);
+    checkBody(body);
+    JPH::RVec3 surPos = JPH::RVec3(surfacePosition.x, surfacePosition.y, surfacePosition.z);
     JPH::Vec3 surNor = JPH::Vec3(surfaceNormal.x, surfaceNormal.y, surfaceNormal.z);
     JPH::Vec3 fluVel = JPH::Vec3(fluidVelocity.x, fluidVelocity.y, fluidVelocity.z);
     JPH::Vec3 grav = JPH::Vec3(gravity.x, gravity.y, gravity.z);
 
-    return getJoltBodyWrite().ApplyBuoyancyImpulse(surPos, surNor, buoyancy, linearDrag, angularDrag, fluVel, grav, deltaTime);
+    // only moves dynamic bodies, and wakes them
+    return getBodyInterface().ApplyBuoyancyImpulse(body.body, surPos, surNor, buoyancy, linearDrag, angularDrag, fluVel, grav, deltaTime);
+}
+
+SubmergedVolume3D Body3D::getSubmergedVolume(const Vector3& surfacePosition, const Vector3& surfaceNormal) const{
+    Body3DComponent& body = getComponent<Body3DComponent>();
+    SubmergedVolume3D result;
+
+    // Jolt has no volume for these
+    for (size_t i = 0; i < body.numShapes; i++){
+        if (body.shapes[i].type == Shape3DType::MESH || body.shapes[i].type == Shape3DType::HEIGHTFIELD){
+            Log::error("Cannot get the submerged volume of mesh or heightfield shapes");
+            return result;
+        }
+    }
+
+    const JPH::Body& jbody = getJoltBody();
+    Vector3 normal = surfaceNormal.normalized();
+    JPH::Vec3 center = JPH::Vec3::sZero();
+    jbody.GetSubmergedVolume(JPH::RVec3(surfacePosition.x, surfacePosition.y, surfacePosition.z), JPH::Vec3(normal.x, normal.y, normal.z),
+        result.totalVolume, result.submergedVolume, center);
+
+    if (result.totalVolume > 0.0f){
+        result.fraction = result.submergedVolume / result.totalVolume;
+    }
+
+    JPH::RVec3 worldCenter = jbody.GetCenterOfMassPosition() + center;
+    result.centerOfBuoyancy = Vector3(worldCenter.GetX(), worldCenter.GetY(), worldCenter.GetZ());
+
+    return result;
 }
 
 Vector3 Body3D::getCenterOfMassPosition(){

@@ -9,9 +9,11 @@
 #include "service/AdMob.h"
 #include "service/InAppPurchase.h"
 #include "service/WebPortal.h"
+#include "networking/NetworkSession.h"
 #include "FileData.h"
 #include "thread/ResourceProgress.h"
 #include "texture/Material.h"
+#include "texture/Framebuffer.h"
 
 using namespace doriax;
 
@@ -86,12 +88,14 @@ namespace luabridge
     template<> struct Stack<WebPortalType> : EnumWrapper<WebPortalType>{};
     template<> struct Stack<WebPortalAdType> : EnumWrapper<WebPortalAdType>{};
     template<> struct Stack<WebPortalEnvironment> : EnumWrapper<WebPortalEnvironment>{};
+    template<> struct Stack<NetworkState> : EnumWrapper<NetworkState>{};
     template<> struct Stack<PurchaseState> : EnumWrapper<PurchaseState>{};
     template<> struct Stack<BillingResponse> : SignedEnumWrapper<BillingResponse>{};
     template<> struct Stack<RecurrenceMode> : EnumWrapper<RecurrenceMode>{};
     template<> struct Stack<SubscriptionReplacementMode> : EnumWrapper<SubscriptionReplacementMode>{};
     template<> struct Stack<CursorType> : EnumWrapper<CursorType>{};
     template<> struct Stack<MouseMode> : EnumWrapper<MouseMode>{};
+    template<> struct Stack<NavigationDirection> : EnumWrapper<NavigationDirection>{};
     template<> struct Stack<ResourceLoadState> : EnumWrapper<ResourceLoadState>{};
     template<> struct Stack<LightState> : EnumWrapper<LightState>{};
     template<> struct Stack<UIEventState> : EnumWrapper<UIEventState>{};
@@ -112,6 +116,7 @@ namespace luabridge
     template<> struct Stack<LightType> : EnumWrapper<LightType>{};
     template<> struct Stack<Occluder2DShape> : EnumWrapper<Occluder2DShape>{};
     template<> struct Stack<ShadowQuality> : EnumWrapper<ShadowQuality>{};
+    template<> struct Stack<ToneMapping> : EnumWrapper<ToneMapping>{};
     template<> struct Stack<SoundState> : EnumWrapper<SoundState>{};
     template<> struct Stack<SoundAttenuation> : EnumWrapper<SoundAttenuation>{};
 
@@ -133,6 +138,9 @@ namespace luabridge
     template<> struct Stack<Joint2DType> : EnumWrapper<Joint2DType>{};
     template<> struct Stack<Joint3DType> : EnumWrapper<Joint3DType>{};
     template<> struct Stack<Body3DMotionQuality> : EnumWrapper<Body3DMotionQuality>{};
+    template<> struct Stack<Shape3DBuildQuality> : EnumWrapper<Shape3DBuildQuality>{};
+    template<> struct Stack<Joint3DMotorState> : EnumWrapper<Joint3DMotorState>{};
+    template<> struct Stack<Character3DGroundState> : EnumWrapper<Character3DGroundState>{};
 
     template <>
     struct Stack <Touch>
@@ -208,6 +216,16 @@ namespace luabridge
         static bool isInstance (lua_State* L, int index)
         {
             return lua_type(L, index) == LUA_TSTRING;
+        }
+    };
+
+    // overloads check isInstance first, which refuses nil, but nil clears a framebuffer texture
+    template <>
+    struct Stack <Framebuffer*> : detail::StackOpSelector<Framebuffer*, true>
+    {
+        static bool isInstance (lua_State* L, int index)
+        {
+            return lua_isnil(L, index) || detail::StackOpSelector<Framebuffer*, true>::isInstance(L, index);
         }
     };
 }

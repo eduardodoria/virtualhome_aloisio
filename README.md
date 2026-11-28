@@ -64,7 +64,7 @@ automático as luzes acendem quando o sol se põe.
 
 Ao lado do relógio, o botão com um medidor abre o painel de desempenho: mostra os quadros por
 segundo e deixa reduzir a resolução, as sombras e a distância da vegetação, para máquinas mais
-fracas. Também desliga a oclusão de ambiente (SSAO) e os reflexos em tela (SSR), que começam
+fracas. Também desliga a oclusão de ambiente (GTAO) e os reflexos em tela (SSR), que começam
 ligados e são o que mais pesa.
 
 ## Este repositório

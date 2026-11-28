@@ -20,6 +20,7 @@
 #include "math/AABB.h"
 #include "pool/TextureDataPool.h"
 #include "subsystem/PhysicsSystem.h"
+#include "subsystem/MeshSystem.h"
 #include <memory>
 #include <algorithm>
 #include <array>
@@ -28,7 +29,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <random>
 #include <cstdint>
 #include <cstring>
 
@@ -41,6 +41,9 @@ namespace {
     constexpr uint32_t SPRITE_SETTLE_HOLD = 4;
     constexpr uint32_t SPRITE_SETTLE_WAIT = 30;
     constexpr uint32_t SPRITE_SETTLE_WAIT_MAX = 960;
+    // a shader sky's capture size, and how often a sky that keeps changing is captured again
+    constexpr int SKY_CAPTURE_SIZE = 256;
+    constexpr float SKY_CAPTURE_INTERVAL = 0.1f;
 
     // the sprite batches move vertices on the CPU with w = 1; a projective model matrix keeps its w on the GPU
     bool hasAffineModel(const Transform& transform){
@@ -118,8 +121,7 @@ namespace {
     // fade distance past which instances can be dropped: only the built-in triangle
     // shaders shrink them to nothing, and the SSR G-buffer has no fade yet
     float instanceFadeCullEnd(const InstancedMeshComponent& instmesh, const MeshComponent& mesh, const Scene& scene){
-        if (scene.isSSREnabled() || !scene.getDefaultMeshShader().empty() ||
-            !instmesh.distanceFade || !mesh.customShader.empty() || !mesh.customDepthShader.empty() ||
+        if (scene.isSSREnabled() || !instmesh.distanceFade ||
             !(instmesh.fadeEnd > instmesh.fadeStart) || !std::isfinite(instmesh.fadeStart) ||
             !std::isfinite(instmesh.fadeEnd) || instmesh.fadeEnd < 0.0f){
             return -1.0f;
@@ -147,6 +149,54 @@ namespace {
     // an instanced mesh with culling off keeps its whole batch, bounds or not
     bool cullsBatch(const MeshComponent& mesh, const InstancedMeshComponent* instmesh){
         return mesh.worldAABB != AABB::ZERO && (!instmesh || instmesh->cullInstances);
+    }
+
+    // whether a shader file's sprites can batch
+    bool batchesShader(const Submesh& submesh){
+        if (submesh.customShaderId == 0)
+            return true;
+        const uint32_t flags = submesh.shader->shaderData.flags;
+        if (flags & (ShaderFlag_ObjectSpace | ShaderFlag_SceneColor | ShaderFlag_SceneDepth))
+            return false;
+        const Rect& rect = submesh.textureRect;
+        const bool wholeTexture = rect.getX() == 0.0f && rect.getY() == 0.0f && rect.getWidth() == 1.0f && rect.getHeight() == 1.0f;
+        if ((flags & ShaderFlag_VertexUV) && submesh.hasTextureRect && !wholeTexture)
+            return false;
+        return !(flags & ShaderFlag_VertexColor) || submesh.material.baseColorFactor == Vector4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    // as the color pass draws it
+    bool drawsUnlit(const Submesh& submesh){
+        return (submesh.shaderProperties & 1u) || (submesh.shader && (submesh.shader->shaderData.flags & ShaderFlag_Unlit));
+    }
+
+    // a batch draws with the first sprite's values of a shader file
+    bool sharesShaderValues(const MeshComponent& a, const MeshComponent& b){
+        return a.submeshes[0].customShaderId == 0 ||
+            (a.submeshes[0].customShaderId == b.submeshes[0].customShaderId && a.shaderValuesKey == b.shaderValuesKey &&
+             a.vertexOffsetMax == b.vertexOffsetMax);
+    }
+
+    // FNV-1a over the names and values
+    void updateShaderValuesKey(MeshComponent& mesh){
+        uint64_t key = 14695981039346656037ull;
+        auto add = [&key](const void* data, size_t size){
+            const unsigned char* bytes = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < size; i++)
+                key = (key ^ bytes[i]) * 1099511628211ull;
+        };
+
+        if (mesh.numSubmeshes > 0){
+            // an inherited shader reads the scene's values too
+            const unsigned char inherits = mesh.submeshes[0].material.shader.empty() ? 1 : 0;
+            add(&inherits, 1);
+            for (const auto& entry : mesh.submeshes[0].material.shaderUniforms){
+                add(entry.first.data(), entry.first.size() + 1);
+                const float value[4] = {entry.second.x, entry.second.y, entry.second.z, entry.second.w};
+                add(value, sizeof(value));
+            }
+        }
+        mesh.shaderValuesKey = key;
     }
 
     // nearest band first (one per doubling of the distance), then grouped by render state
@@ -186,64 +236,135 @@ namespace {
         render.applyUniformBlock(slot, sizeof(fade), &fade);
     }
 
-    // custom block of a forked shader, with the engine-written members refreshed
-    void applyCustomUniforms(ObjectRender& render, CustomUniformBlock& block, float frameTime, const Vector2& resolution){
+    // a parameter block with this draw's engine and shared values
+    void applyParameters(ObjectRender& render, ShaderParameterBlock& block, const ShaderEffectView& view, const Vector2& resolution){
         if (block.slot == -1)
             return;
 
-        block.writeTime(frameTime);
-        block.writeResolution(resolution.x, resolution.y);
-        render.applyUniformBlock(block.slot, (unsigned int)block.data.size(), block.data.data());
+        block.writeFrame(view, resolution);
+        render.applyUniformBlock(block.slot, block.size, block.data.data());
     }
 
-    // both stages of a single-block component, rewritten first when its values changed
-    template<typename T>
-    void applyCustomUniforms(ObjectRender& render, T& component, const Scene* scene, ShaderType type,
-                             float frameTime, const Vector2& resolution){
-        if (component.needUpdateShaderUniforms){
-            const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(type, component.customShader);
-            component.customVSParams.writeValues(component.shaderUniforms, inherited);
-            component.customFSParams.writeValues(component.shaderUniforms, inherited);
-            component.needUpdateShaderUniforms = false;
+    // the offset comes in world units, the shader turns it to model space
+    void applyVertexParameters(ObjectRender& render, ShaderParameterBlock& block, const MeshComponent& mesh, const Transform& transform,
+                               const ShaderEffectView& view, const Vector2& resolution){
+        if (block.slot == -1)
+            return;
+
+        block.writeVertexContext(view, transform.modelMatrix, mesh.vertexOffsetMax);
+        applyParameters(render, block, view, resolution);
+    }
+
+    // the fragment stage of the depth and G-buffer passes
+    void applyFragmentParameters(ObjectRender& render, ShaderParameterBlock& block, const ShaderEffectView& view, const Vector2& resolution, bool coverage){
+        if (block.slot == -1)
+            return;
+
+        block.writeFragmentContext(view, coverage, false);
+        applyParameters(render, block, view, resolution);
+    }
+
+    // the material's values, then the shader file's after them
+    void applyMaterialParameters(ObjectRender& render, Submesh& submesh, void* material, unsigned int size,
+                                 const ShaderEffectView& view, const Vector2& resolution){
+        ShaderParameterBlock& block = submesh.paramsFS;
+        if (block.slot == -1){
+            render.applyUniformBlock(submesh.slotFSParams, size, material);
+            return;
         }
-        applyCustomUniforms(render, component.customVSParams, frameTime, resolution);
-        applyCustomUniforms(render, component.customFSParams, frameTime, resolution);
+
+        std::memcpy(block.data.data(), material, std::min(size, block.firstOffset));
+        block.writeFragmentContext(view, true, submesh.alphaBlend);
+        applyParameters(render, block, view, resolution);
     }
 
-    // the mesh blocks of both forks, from whichever pass draws first (depth runs before color)
-    void writeCustomUniforms(MeshComponent& mesh, const Scene* scene){
+    // of the lighting maps, float where it renders so a sky brighter than white lights as bright
+    ColorFormat environmentFormat(){
+        return FramebufferRender::isColorFormatSupported(ColorFormat::RGBA16F) ? ColorFormat::RGBA16F : ColorFormat::RGBA;
+    }
+
+    // a framebuffer the shader samples, which changes with no value changing
+    bool samplesFramebuffer(const ShaderTextureValues& textures, ShaderData& shaderData){
+        for (const auto& texture : textures){
+            if (texture.second.isFramebuffer() && shaderData.samplesTexture(texture.first))
+                return true;
+        }
+        return false;
+    }
+
+    // both stages of a single-shader component, when its values changed
+    template<typename T>
+    void writeComponentParameters(T& component, const Scene* scene, ShaderType type){
+        if (!component.needUpdateShaderUniforms)
+            return;
+
+        const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(type, component.shader);
+        component.paramsVS.writeObject(component.shaderUniforms, inherited);
+        component.paramsFS.writeObject(component.shaderUniforms, inherited);
+        component.needUpdateShaderUniforms = false;
+    }
+
+    // both stages of a single-shader component, rewritten first when its values changed
+    template<typename T>
+    void applyParameters(ObjectRender& render, T& component, const Scene* scene, ShaderType type, const Matrix4& modelMatrix,
+                         const ShaderEffectView& view, const Vector2& resolution){
+        writeComponentParameters(component, scene, type);
+        component.paramsVS.writeVertexContext(view, modelMatrix, 0.0f);
+        applyParameters(render, component.paramsVS, view, resolution);
+        applyParameters(render, component.paramsFS, view, resolution);
+    }
+
+    // the mesh blocks of every pass, from whichever draws first (depth does)
+    void writeParameters(MeshComponent& mesh, const Scene* scene){
         if (!mesh.needUpdateShaderUniforms)
             return;
 
-        const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(ShaderType::MESH, mesh.customShader);
         for (int i = 0; i < mesh.numSubmeshes; i++){
-            mesh.submeshes[i].customVSParams.writeValues(mesh.shaderUniforms, inherited);
-            mesh.submeshes[i].customFSParams.writeValues(mesh.shaderUniforms, inherited);
-            mesh.submeshes[i].customVSDepthParams.writeValues(mesh.shaderUniforms, inherited);
-            mesh.submeshes[i].customFSDepthParams.writeValues(mesh.shaderUniforms, inherited);
+            Submesh& submesh = mesh.submeshes[i];
+            const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(ShaderType::MESH, submesh.material.shader);
+            submesh.paramsVS.writeObject(submesh.material.shaderUniforms, inherited);
+            submesh.paramsFS.writeObject(submesh.material.shaderUniforms, inherited);
+            submesh.depthParamsVS.writeObject(submesh.material.shaderUniforms, inherited);
+            submesh.depthParamsFS.writeObject(submesh.material.shaderUniforms, inherited);
+            submesh.gbufferParamsVS.writeObject(submesh.material.shaderUniforms, inherited);
+            submesh.gbufferParamsFS.writeObject(submesh.material.shaderUniforms, inherited);
         }
+        updateShaderValuesKey(mesh);
         mesh.needUpdateShaderUniforms = false;
     }
 
-    // the water blocks of both forks, from whichever pass draws first (underwater runs before the surface)
-    void writeCustomUniforms(WaterComponent& water, const Scene* scene){
+    // the water blocks of both shaders, from whichever draws first (underwater does)
+    void writeParameters(WaterComponent& water, const Scene* scene){
         if (!water.needUpdateShaderUniforms)
             return;
 
-        const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(ShaderType::WATER, water.customShader);
-        water.customVSParams.writeValues(water.shaderUniforms, inherited);
-        water.customFSParams.writeValues(water.shaderUniforms, inherited);
-        water.customUnderwaterParams.writeValues(water.shaderUniforms, inherited);
+        const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(ShaderType::WATER, water.shader);
+        water.paramsVS.writeObject(water.shaderUniforms, inherited);
+        water.paramsFS.writeObject(water.shaderUniforms, inherited);
+        water.underwaterParamsVS.writeObject(water.shaderUniforms, inherited);
+        water.underwaterParamsFS.writeObject(water.shaderUniforms, inherited);
         water.needUpdateShaderUniforms = false;
     }
 
     // flags the components that inherit their default shader
-    template<typename ComponentArrayPtr>
-    void flagInheritedUniforms(const ComponentArrayPtr& components){
+    template<typename ComponentArrayPtr, typename Field>
+    void flagInheritedUniforms(const ComponentArrayPtr& components, Field shader){
         for (size_t i = 0; i < components->size(); i++){
             auto& component = components->getComponentFromIndex(i);
-            if (component.customShader.empty())
+            if ((component.*shader).empty())
                 component.needUpdateShaderUniforms = true;
+        }
+    }
+
+    // flags the meshes with a material that inherits the default shader
+    template<typename ComponentArrayPtr>
+    void flagInheritedMaterials(const ComponentArrayPtr& meshes){
+        for (size_t i = 0; i < meshes->size(); i++){
+            MeshComponent& mesh = meshes->getComponentFromIndex(i);
+            for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+                if (mesh.submeshes[s].material.shader.empty())
+                    mesh.needUpdateShaderUniforms = true;
+            }
         }
     }
 
@@ -343,6 +464,7 @@ TextureRender RenderSystem::emptyCubeBlack;
 TextureRender RenderSystem::emptyCubeWhite;
 TextureRender RenderSystem::emptyNormal;
 TextureRender RenderSystem::emptyShadowDepth;
+TextureRender RenderSystem::shaderSamplers[9];
 
 bool RenderSystem::emptyTexturesCreated = false;
 
@@ -352,12 +474,12 @@ RenderSystem::RenderSystem(Scene* scene): SubSystem(scene){
 
     this->scene = scene;
 
-    ssaoLoaded = false;
-    ssaoWidth = 0;
-    ssaoHeight = 0;
-    ssaoSlotParams = -1;
-    ssaoBlurSlotParams = -1;
-    currentSSAOTexture = NULL;
+    gtaoLoaded = false;
+    gtaoWidth = 0;
+    gtaoHeight = 0;
+    gtaoSlotParams = -1;
+    gtaoBlurSlotParams = -1;
+    currentGTAOTexture = NULL;
     currentSceneDepthTexture = NULL;
     depthPrePassRendered = false;
     currentSceneCopy = NULL;
@@ -365,9 +487,10 @@ RenderSystem::RenderSystem(Scene* scene): SubSystem(scene){
     resumePassRender.setLoadActionLoad();
     resumePassRender.setDepthLoadActionLoad();
     currentUnderwater = NULL;
+    currentTarget = NULL;
     hasWaterDepth = false;
     onlyDirectionalLights = false;
-    frameTime = 0.0f;
+    animationTime = 0.0;
     passResolution = Vector2(0.0f, 0.0f);
 
     ssrLoaded = false;
@@ -382,15 +505,17 @@ RenderSystem::RenderSystem(Scene* scene): SubSystem(scene){
     }
     compositeOcclusionSlot = std::pair<int, int>(-1, -1);
     ssrProbeCount = 0;
-    swapchainRedirect = false;
+    swapchainRedirect = nullptr;
 
     blitLoaded = false;
+    fixedResolutionActive = false;
     fixedResWidth = 0;
     fixedResHeight = 0;
     blitSlotParams = -1;
 
     probeFilterLoaded = false;
     probeSourceSize = 0;
+    skyCaptureElapsed = 0.0f;
     probeFilterSlotParams = -1;
 
     postProcessLoaded = false;
@@ -400,6 +525,16 @@ RenderSystem::RenderSystem(Scene* scene): SubSystem(scene){
     postProcessHeight = 0;
     postProcessNeedsDepth = false;
     postProcessNeedsGBuffer = false;
+
+    bloomLoaded = false;
+    bloomLevels = 0;
+    bloomWidth = 0;
+    bloomHeight = 0;
+    bloomDownSlotParams = -1;
+    bloomUpSlotParams = -1;
+
+    toneMappingLoaded = false;
+    toneMappingSlotParams = -1;
 
     shadowAtlasSlotResolution = 0;
     shadowAtlasCols = 0;
@@ -444,6 +579,8 @@ void RenderSystem::load(){
     hasShadows = false;
     onlyDirectionalLights = false;
     hasFog = false;
+    hasFogSky = false;
+    fogSkyBlend = 0.0f;
     hasIBL = false;
     hasReflectionProbes = false;
     hasWaterDepth = false;
@@ -468,6 +605,11 @@ void RenderSystem::destroy(){
 
     unsettleSprites();
 
+    for (auto& copy : shaderLevelTextures){
+        copy.second.destroy();
+    }
+    shaderLevelTextures.clear();
+
     // Before the transform traversal below, which the camera entities are part of.
     while (!mirrorCameras.empty()){
         destroyMirrorCamera(mirrorCameras.begin()->first);
@@ -481,11 +623,14 @@ void RenderSystem::destroy(){
 
     emptyTexturesCreated = false;
 
-    destroySSAO();
+    destroyGTAO();
     destroySSR();
     destroyBlit();
     destroyProbeFilter();
+    destroySkyCapture();
     destroyPostProcess();
+    destroyBloom();
+    destroyToneMapping();
     for (InstanceView& view : instanceViews){
         view.buffer.getRender()->destroyBuffer();
         view.data.clear();
@@ -666,6 +811,18 @@ void RenderSystem::createEmptyTextures(){
         emptyCubeBlack.createTexture(
                 "empty|cube|black", 8, 8, ColorFormat::RGBA, TextureType::TEXTURE_CUBE, 6, data_array, size_array, 
                 TextureFilter::NEAREST, TextureFilter::NEAREST, TextureWrap::REPEAT, TextureWrap::REPEAT);
+
+        data_array[0] = (void*)pixelsWhite;
+        size_array[0] = 4;
+        const TextureFilter filters[3] = {TextureFilter::NEAREST, TextureFilter::LINEAR, TextureFilter::LINEAR_MIPMAP_LINEAR};
+        const TextureWrap wraps[3] = {TextureWrap::REPEAT, TextureWrap::CLAMP_TO_EDGE, TextureWrap::MIRRORED_REPEAT};
+        for (int f = 0; f < 3; f++){
+            for (int w = 0; w < 3; w++){
+                shaderSamplers[f * 3 + w].createTexture(
+                        "sampler|" + std::to_string(f) + "|" + std::to_string(w), 1, 1, ColorFormat::RGBA, TextureType::TEXTURE_2D, 1, data_array, size_array,
+                        filters[f], (f == 0) ? TextureFilter::NEAREST : TextureFilter::LINEAR, wraps[w], wraps[w]);
+            }
+        }
 
         emptyTexturesCreated = true;
     }
@@ -1136,18 +1293,18 @@ void RenderSystem::processLights(int numLights, CameraComponent& camera, Transfo
 
                 for (int c = 0; c < (int)numMaps; c++){
                     if (light.type == LightType::POINT){
-                        fs_point_shadows.bias_texSize_nearFar[light.shadowMapIndex+c] = Vector4(
+                        fs_shadows.pointBias_texSize_nearFar[light.shadowMapIndex+c] = Vector4(
                             light.shadowBias,
                             (float)shadowPointAtlasSlotResolution,
                             light.cameras[c].nearFar.x,
                             light.cameras[c].nearFar.y);
                     }else{
-                        shadowProjection.lightViewProjectionMatrix[light.shadowMapIndex+c] = light.cameras[c].lightViewProjectionMatrix;
+                        fs_shadows.lightViewProjectionMatrix[light.shadowMapIndex+c] = light.cameras[c].lightViewProjectionMatrix;
 
                         float projScale = std::max(std::abs(light.cameras[c].lightProjectionMatrix[0][0]),
                                                    std::abs(light.cameras[c].lightProjectionMatrix[1][1]));
                         float texelSizeWorld = (projScale > 0.0f) ? 2.0f / (projScale * (float)shadowAtlasSlotResolution) : 0.0f;
-                        shadowProjection.shadowParams[light.shadowMapIndex+c] = Vector4(light.shadowNormalBias * texelSizeWorld, light.cameras[c].splitBlend, 0.0, 0.0);
+                        fs_shadows.shadowParams[light.shadowMapIndex+c] = Vector4(light.shadowNormalBias * texelSizeWorld, light.cameras[c].splitBlend, 0.0, 0.0);
 
                         fs_shadows.bias_texSize_nearFar[light.shadowMapIndex+c] = Vector4(
                             light.shadowBias,
@@ -1176,7 +1333,9 @@ void RenderSystem::processLights(int numLights, CameraComponent& camera, Transfo
         case ShadowQuality::HIGH:   pcfRadius = 3.0f; break;
     }
 
-    fs_lighting.eyePos = Vector4(cameraTransform.worldPosition.x, cameraTransform.worldPosition.y, cameraTransform.worldPosition.z, 0.0);
+    // w: 1 for perspective cameras
+    fs_lighting.eyePos = Vector4(cameraTransform.worldPosition.x, cameraTransform.worldPosition.y, cameraTransform.worldPosition.z,
+                                 camera.type == CameraType::CAMERA_PERSPECTIVE ? 1.0f : 0.0f);
     fs_lighting.cameraDir = Vector4(camera.worldDirection.x, camera.worldDirection.y, camera.worldDirection.z, pcfRadius);
     fs_lighting.globalIllum = Vector4(scene->getGlobalIlluminationColorLinear(), scene->getGlobalIlluminationIntensity());
 
@@ -1184,27 +1343,9 @@ void RenderSystem::processLights(int numLights, CameraComponent& camera, Transfo
     if (hasIBL){
         auto skys = scene->getComponentArray<SkyComponent>();
         if (skys->size() > 0){
-            SkyComponent& sky = skys->getComponentFromIndex(0);
-            Vector3 linColor = Color::sRGBToLinear(Vector3(sky.color.x, sky.color.y, sky.color.z));
-            fs_lighting.envColor = Vector4(linColor.x, linColor.y, linColor.z, Angle::defaultToRad(sky.rotation));
+            fs_lighting.envColor = getSkyEnvironment(skys->getComponentFromIndex(0));
         }
     }
-
-    // inverse viewport size, used by USE_SSAO to convert gl_FragCoord to a screen UV.
-    // .z = SSAO debug flag (output raw AO); .w = rendering-flipped flag (the AO buffer
-    // is in logical orientation, so flip Y on sample when the color pass is flipped).
-    float vpW = Engine::getViewRect().getWidth();
-    float vpH = Engine::getViewRect().getHeight();
-    if (isFixedResolutionActive() && !camera.renderToTexture){
-        // the main color pass renders into the fixed-resolution target
-        vpW = (float)scene->getFixedResolutionWidth();
-        vpH = (float)scene->getFixedResolutionHeight();
-    }
-    fs_lighting.viewportInfo = Vector4(
-        (vpW > 0.0f) ? 1.0f / vpW : 0.0f,
-        (vpH > 0.0f) ? 1.0f / vpH : 0.0f,
-        scene->isSSAODebug() ? 1.0f : 0.0f,
-        isRenderingFlipped(camera) ? 1.0f : 0.0f);
 
     // Setting intensity of other lights to zero
     for (int i = numLights; i < MAX_LIGHTS; i++){
@@ -1360,7 +1501,30 @@ bool RenderSystem::loadAndProcessFog(){
         fs_fog.density_start_end = Vector4(fog->density, 0.0, fog->linearStart, fog->linearEnd);
     }
 
+    // taking the sky's color is a variant of the meshes the sky does not light, kept once taken
+    fogSkyBlend = fog ? std::clamp(fog->skyBlend, 0.0f, 1.0f) : 0.0f;
+    if (!hasFogSky && fogSkyBlend > 0.0f && scene->getComponentArray<SkyComponent>()->size() > 0){
+        hasFogSky = true;
+        needReloadMeshes();
+    }
+
     return hasFog;
+}
+
+// how much the fog takes of the sky this frame draws: none until it has its lighting maps
+void RenderSystem::updateFogSky(){
+    fs_fog.forward_skyBlend.w = 0.0f;
+    fs_fog.skyEnvironment = Vector4(1.0f, 1.0f, 1.0f, 0.0f);
+
+    auto skys = scene->getComponentArray<SkyComponent>();
+    if (skys->size() == 0)
+        return;
+
+    const SkyComponent& sky = skys->getComponentFromIndex(0);
+    if (sky.irradianceMap && sky.prefilteredMap){
+        fs_fog.forward_skyBlend.w = fogSkyBlend;
+        fs_fog.skyEnvironment = getSkyEnvironment(sky);
+    }
 }
 
 // pooled maps stay alive in TexturePool for reuse; only unpooled ones are destroyed
@@ -1376,9 +1540,167 @@ void RenderSystem::releaseSkyEnvironment(SkyComponent& sky){
     sky.envMapsLoaded = false;
 }
 
+bool RenderSystem::isSkyCaptured(const SkyComponent& sky) const{
+    return !(sky.shader.empty() ? scene->getDefaultCustomShader(ShaderType::SKYBOX) : sky.shader).empty();
+}
+
+// a capture has the tint the shader drew
+Vector4 RenderSystem::getSkyEnvironment(const SkyComponent& sky) const{
+    const Vector3 tint = isSkyCaptured(sky) ? Vector3(1.0f, 1.0f, 1.0f) : Color::sRGBToLinear(Vector3(sky.color.x, sky.color.y, sky.color.z));
+    return Vector4(tint.x, tint.y, tint.z, Angle::defaultToRad(sky.rotation));
+}
+
+// the sky's color, and the strongest directional light as its sun
+void RenderSystem::updateSkyParams(const SkyComponent& sky){
+    fs_sky.color = sky.color;
+    fs_sky.sunDirection = Vector4(0.0f, 1.0f, 0.0f, 0.0f);
+    fs_sky.sunColor = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // the sky's own space, as its directions are
+    const Quaternion worldToSky(0, -sky.rotation, 0);
+    float strongest = 0.0f;
+    auto lights = scene->getComponentArray<LightComponent>();
+    for (int i = 0; i < lights->size(); i++){
+        const LightComponent& light = lights->getComponentFromIndex(i);
+        if (light.type != LightType::DIRECTIONAL || light.intensity <= strongest)
+            continue;
+
+        strongest = light.intensity;
+        const Vector3 toSun = worldToSky * (-light.worldDirection.normalized());
+        fs_sky.sunDirection = Vector4(toSun.x, toSun.y, toSun.z, 1.0f);
+        fs_sky.sunColor = Vector4(light.color.x * light.intensity, light.color.y * light.intensity, light.color.z * light.intensity, 0.0f);
+    }
+}
+
+// Draws the sky into a cube in its own space, as mesh lighting turns it with sky.rotation,
+// and filters it into the lighting maps. It runs again when what the shader reads changes.
+void RenderSystem::captureSky(SkyComponent& sky){
+    if (!sky.loaded || !isSkyCaptured(sky))
+        return;
+
+    Transform captureTransform;
+    CameraComponent captureCamera;
+    // a camera makes its own framebuffer, which a capture never uses
+    const std::unique_ptr<Framebuffer> unusedFramebuffer(captureCamera.framebuffer);
+    setCaptureCamera(captureCamera, captureTransform, Vector3(0.0f, 0.0f, 0.0f), 0, 0.1f, 10.0f);
+    // no camera owns a capture, so view parameters read their declared defaults
+    setEffectView(NULL_ENTITY, captureCamera, captureTransform);
+    effectView.pass = ShaderPass::SKY_CAPTURE;
+    const Vector2 resolution((float)SKY_CAPTURE_SIZE, (float)SKY_CAPTURE_SIZE);
+
+    // what the shader reads, as the capture would write it; the sun only when it reads it
+    writeComponentParameters(sky, scene, ShaderType::SKYBOX);
+    sky.paramsFS.writeFrame(effectView, resolution);
+    fs_sky_t read = fs_sky;
+    if (!(sky.shaderRender->shaderData.flags & ShaderFlag_SkySun)){
+        read.sunDirection = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+        read.sunColor = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    // the background shows where the sky is transparent
+    const Vector4 background = scene->getBackgroundColor();
+    std::vector<uint8_t> inputs(sizeof(fs_sky_t) + sizeof(Vector4) + sky.paramsFS.data.size());
+    std::memcpy(inputs.data(), &read, sizeof(fs_sky_t));
+    std::memcpy(inputs.data() + sizeof(fs_sky_t), &background, sizeof(Vector4));
+    if (!sky.paramsFS.data.empty())
+        std::memcpy(inputs.data() + sizeof(fs_sky_t) + sizeof(Vector4), sky.paramsFS.data.data(), sky.paramsFS.data.size());
+
+    // a framebuffer it samples changes without a value changing; a sky that keeps changing
+    // is captured again every SKY_CAPTURE_INTERVAL at most
+    const bool live = sky.texture.isFramebuffer() || samplesFramebuffer(sky.shaderTextures, sky.shaderRender->shaderData);
+    const bool changed = live || inputs != skyCaptureInputs;
+    if (!sky.needUpdateEnvironment && (!changed || skyCaptureElapsed < SKY_CAPTURE_INTERVAL))
+        return;
+
+    const ColorFormat format = environmentFormat();
+    if (!skyCaptureFramebuffer.isCreated() && !skyCaptureFramebuffer.createFramebuffer(TextureType::TEXTURE_CUBE,
+            SKY_CAPTURE_SIZE, SKY_CAPTURE_SIZE, TextureFilter::LINEAR, TextureFilter::LINEAR, TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE, false, format))
+        return;
+
+    const Matrix4 viewProjection = sky.skyViewProjectionMatrix;
+    capturingReflectionProbe = true;
+    passResolution = resolution;
+    skyCapturePass.setClearColor(background);
+    for (int face = 0; face < 6; face++){
+        setCaptureCamera(captureCamera, captureTransform, Vector3(0.0f, 0.0f, 0.0f), face, 0.1f, 10.0f);
+        setEffectView(NULL_ENTITY, captureCamera, captureTransform);
+        effectView.pass = ShaderPass::SKY_CAPTURE;
+        sky.skyViewProjectionMatrix = getSkyViewProjection(captureCamera, 0.0f);
+        skyCapturePass.startRenderPass(&skyCaptureFramebuffer, (size_t)face);
+        drawSky(sky, PIP_RTT_INVERT);
+        skyCapturePass.endRenderPass();
+    }
+    capturingReflectionProbe = false;
+    sky.skyViewProjectionMatrix = viewProjection;
+
+    // a texture still loading left the faces undrawn
+    if (sky.needUpdateTexture)
+        return;
+
+    if (!skyCaptureIrradiance)
+        skyCaptureIrradiance = std::make_shared<TextureRender>();
+    if (!skyCapturePrefiltered)
+        skyCapturePrefiltered = std::make_shared<TextureRender>();
+    if (!filterEnvironment(skyCaptureFramebuffer.getColorTexture(), SKY_CAPTURE_SIZE, format, *skyCapturePrefiltered, skyCaptureIrradiance.get()))
+        return;
+
+    skyCaptureInputs = std::move(inputs);
+    skyCaptureElapsed = 0.0f;
+    sky.needUpdateEnvironment = false;
+    // the meshes drew with the IBL variant all along and bind the maps on each draw
+    if (sky.irradianceMap != skyCaptureIrradiance){
+        releaseSkyEnvironment(sky);
+        sky.irradianceMap = skyCaptureIrradiance;
+        sky.prefilteredMap = skyCapturePrefiltered;
+        sky.envMapsLoaded = true;
+    }
+}
+
+// the sky a fog takes its color from: the maps the lighting reads, which a capture replaces
+void RenderSystem::addFogSky(ObjectRender& render, Submesh& submesh){
+    if (hasFogSky)
+        addSkyEnvironment(render, submesh.shader->shaderData);
+}
+
+void RenderSystem::addSkyEnvironment(ObjectRender& render, ShaderData& shaderData){
+    TextureRender* irradiance = &emptyCubeBlack;
+    TextureRender* prefiltered = &emptyCubeBlack;
+    auto skys = scene->getComponentArray<SkyComponent>();
+    if (skys->size() > 0){
+        SkyComponent& sky = skys->getComponentFromIndex(0);
+        if (sky.irradianceMap && sky.prefilteredMap){
+            irradiance = sky.irradianceMap.get();
+            prefiltered = sky.prefilteredMap.get();
+        }
+    }
+    render.addTexture(shaderData.getTextureIndex(TextureShaderType::IRRADIANCEMAP), ShaderStageType::FRAGMENT, irradiance);
+    render.addTexture(shaderData.getTextureIndex(TextureShaderType::PREFILTEREDMAP), ShaderStageType::FRAGMENT, prefiltered);
+}
+
+void RenderSystem::destroySkyCapture(){
+    skyCaptureFramebuffer.destroyFramebuffer();
+    if (skyCaptureIrradiance)
+        skyCaptureIrradiance->destroyTexture();
+    if (skyCapturePrefiltered)
+        skyCapturePrefiltered->destroyTexture();
+    skyCaptureIrradiance.reset();
+    skyCapturePrefiltered.reset();
+    skyCaptureInputs.clear();
+}
+
 // generates (or regenerates) the IBL environment maps from the sky texture,
 // must run while the texture pixels are still on CPU (before the sky GPU upload)
 void RenderSystem::updateSkyEnvironment(SkyComponent& sky){
+    // a shader file's sky is captured in the draw
+    if (isSkyCaptured(sky))
+        return;
+
+    // the maps of a shader file the sky no longer has give way to the texture's
+    if (skyCaptureFramebuffer.isCreated()){
+        releaseSkyEnvironment(sky);
+        destroySkyCapture();
+        sky.needUpdateEnvironment = true;
+    }
+
     if (!sky.needUpdateEnvironment)
         return;
 
@@ -1730,7 +2052,7 @@ void RenderSystem::renderReflectionProbeCapture(){
     if (!runtime.captureFramebuffer.isCreated() || runtime.resolution != resolution){
         runtime.captureFramebuffer.destroyFramebuffer();
         if (!runtime.captureFramebuffer.createFramebuffer(TextureType::TEXTURE_CUBE, (int)resolution, (int)resolution,
-                TextureFilter::LINEAR, TextureFilter::LINEAR, TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE, false)){
+                TextureFilter::LINEAR, TextureFilter::LINEAR, TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE, false, environmentFormat())){
             return;
         }
         runtime.resolution = resolution;
@@ -1738,47 +2060,25 @@ void RenderSystem::renderReflectionProbeCapture(){
         runtime.ready = false;
     }
 
-    static const Vector3 directions[6] = {
-        Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 1, 0),
-        Vector3(0, -1, 0), Vector3(0, 0, 1), Vector3(0, 0, -1)
-    };
-    static const Vector3 ups[6] = {
-        Vector3(0, -1, 0), Vector3(0, -1, 0), Vector3(0, 0, 1),
-        Vector3(0, 0, -1), Vector3(0, -1, 0), Vector3(0, -1, 0)
-    };
-
     int face = runtime.nextFace;
     Vector3 capturePosition = runtime.capturePosition;
 
     Transform captureTransform;
-    captureTransform.position = capturePosition;
-    captureTransform.worldPosition = capturePosition;
-    captureTransform.worldScale = Vector3(1.0f, 1.0f, 1.0f);
-    captureTransform.parent = NULL_ENTITY;
-
     CameraComponent captureCamera;
-    captureCamera.type = CameraType::CAMERA_PERSPECTIVE;
-    captureCamera.renderToTexture = true;
-    // cube faces flip on the opposite backends from 2D RTT (see
-    // isRenderingFlipped), so the matching winding is PIP_RTT_INVERT
-    captureCamera.invertCulling = true;
-    captureCamera.autoResize = false;
-    captureCamera.useTarget = true;
-    captureCamera.target = capturePosition + directions[face];
-    captureCamera.up = ups[face];
-    captureCamera.yfov = 1.57079632679f;
-    captureCamera.aspect = 1.0f;
-    captureCamera.nearClip = std::max(probe->nearClip, 0.001f);
-    captureCamera.farClip = std::max(probe->farClip, captureCamera.nearClip + 0.001f);
-    updateCamera(captureCamera, captureTransform);
+    setCaptureCamera(captureCamera, captureTransform, capturePosition, face, probe->nearClip, probe->farClip);
 
     const fs_lighting_t mainLighting = fs_lighting;
-    fs_lighting.eyePos = Vector4(capturePosition.x, capturePosition.y, capturePosition.z, 0.0f);
+    fs_lighting.eyePos = Vector4(capturePosition.x, capturePosition.y, capturePosition.z, 1.0f);
     fs_lighting.cameraDir = Vector4(captureCamera.worldDirection.x, captureCamera.worldDirection.y,
                                     captureCamera.worldDirection.z, mainLighting.cameraDir.w);
+    // GTAO is the main camera's, not last frame's in a probe
+    fs_lighting.viewportInfo.z = 0.0f;
+    currentGTAOTexture = &emptyWhite;
     applyViewLights(capturePosition);
 
     capturingReflectionProbe = true;
+    // no camera owns a capture, so view parameters read their declared defaults
+    setEffectView(NULL_ENTITY, captureCamera, captureTransform);
     passResolution = Vector2((float)resolution, (float)resolution);
     runtime.capturePass.setClearColor(probe->includeSky ? scene->getBackgroundColor() : Vector4(0.0f, 0.0f, 0.0f, 1.0f));
     runtime.capturePass.startRenderPass(&runtime.captureFramebuffer, (size_t)face);
@@ -1802,7 +2102,7 @@ void RenderSystem::renderReflectionProbeCapture(){
             continue;
         Transform& transform = transforms->getComponentFromIndex(i);
         MeshComponent* mesh = scene->findComponent<MeshComponent>(entity);
-        if (!mesh || !transform.visible || mesh->transparent || !mesh->renderInReflectionProbes)
+        if (!mesh || !transform.visibleInHierarchy || mesh->transparent || !mesh->renderInReflectionProbes)
             continue;
 
         updateMVP(i, transform, captureCamera, captureTransform);
@@ -1830,6 +2130,37 @@ void RenderSystem::renderReflectionProbeCapture(){
         probe->needUpdate = false;
         activeReflectionProbe = NULL_ENTITY;
     }
+}
+
+void RenderSystem::setCaptureCamera(CameraComponent& camera, Transform& transform, const Vector3& position, int face, float nearClip, float farClip){
+    static const Vector3 directions[6] = {
+        Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 1, 0),
+        Vector3(0, -1, 0), Vector3(0, 0, 1), Vector3(0, 0, -1)
+    };
+    static const Vector3 ups[6] = {
+        Vector3(0, -1, 0), Vector3(0, -1, 0), Vector3(0, 0, 1),
+        Vector3(0, 0, -1), Vector3(0, -1, 0), Vector3(0, -1, 0)
+    };
+
+    transform.position = position;
+    transform.worldPosition = position;
+    transform.worldScale = Vector3(1.0f, 1.0f, 1.0f);
+    transform.parent = NULL_ENTITY;
+
+    camera.type = CameraType::CAMERA_PERSPECTIVE;
+    camera.renderToTexture = true;
+    // cube faces flip on the opposite backends from 2D RTT (see
+    // isRenderingFlipped), so the matching winding is PIP_RTT_INVERT
+    camera.invertCulling = true;
+    camera.autoResize = false;
+    camera.useTarget = true;
+    camera.target = position + directions[face];
+    camera.up = ups[face];
+    camera.yfov = 1.57079632679f;
+    camera.aspect = 1.0f;
+    camera.nearClip = std::max(nearClip, 0.001f);
+    camera.farClip = std::max(farClip, camera.nearClip + 0.001f);
+    updateCamera(camera, transform);
 }
 
 void RenderSystem::loadProbeFilter(){
@@ -1867,8 +2198,6 @@ void RenderSystem::destroyProbeFilter(){
     probeFilterLoaded = false;
 }
 
-// Prefilters the finished captures like IBLEnvironment does the sky: a box mip chain of
-// the capture, then one GGX roughness per level sampled from it.
 void RenderSystem::filterReflectionProbes(){
     for (auto& entry : reflectionProbeRuntimes){
         ReflectionProbeRuntime& runtime = *entry.second;
@@ -1879,70 +2208,94 @@ void RenderSystem::filterReflectionProbes(){
         if (!probeFilterLoaded)
             return;
 
-        const int size = IBLEnvironment::SPECULAR_BASE_SIZE;
-        const int levels = IBLEnvironment::SPECULAR_MIPS;
-        const int captureSize = (int)runtime.resolution;
-        // like IBLEnvironment, the chain starts no larger than the prefiltered map
-        const int sourceSize = std::min(captureSize, size);
-        int sourceLevels = 1;
-        while ((sourceSize >> sourceLevels) > 0)
-            sourceLevels++;
-        auto createMap = [](TextureRender& map, int mapSize, int mapLevels){
-            return map.createFramebufferTexture(TextureType::TEXTURE_CUBE, false, false, mapSize, mapSize,
-                    TextureFilter::LINEAR_MIPMAP_LINEAR, TextureFilter::LINEAR, TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE,
-                    ColorFormat::RGBA, mapLevels);
-        };
-        if (!probeSourceMap.isCreated() || probeSourceSize != sourceSize){
-            probeSourceMap.destroyTexture();
-            probeReduceMap.destroyTexture();
-            if (!createMap(probeSourceMap, sourceSize, sourceLevels) || !createMap(probeReduceMap, sourceSize, sourceLevels))
-                continue;
-            probeSourceSize = sourceSize;
-        }
-        if (!runtime.filteredMap.isCreated() && !createMap(runtime.filteredMap, size, levels))
-            continue;
-
-        ShaderData& sd = probeFilterShader.get()->shaderData;
-        auto filterPass = [&](TextureRender& target, TextureRender& source, int level, int face){
-            probeFilterPassRender.startRenderPass(&target, (size_t)face, level);
-            if (probeFilterRender.beginDraw(PIP_RTT_COLORONLY)){
-                probeFilterRender.addTexture(sd.getTextureIndex(TextureShaderType::PROBESOURCE), ShaderStageType::FRAGMENT, &source);
-                probeFilterRender.applyUniformBlock(probeFilterSlotParams, sizeof(fs_probe_filter_t), &fs_probe_filter);
-                probeFilterRender.draw(0, 3, 1);
-            }
-            probeFilterPassRender.endRenderPass();
-        };
-
-        auto downsampleLevel = [&](TextureRender& target, TextureRender& source, int level, int sourceLevel, int sourceBaseSize){
-            const int levelSize = sourceSize >> level;
-            const int sourceLevelSize = sourceBaseSize >> sourceLevel;
-            const float taps = (float)std::min(16, (sourceLevelSize + levelSize - 1) / levelSize);
-            for (int face = 0; face < 6; face++){
-                fs_probe_filter.params = Vector4(0.0f, (float)face, taps, 1.0f);
-                fs_probe_filter.source = Vector4((float)levelSize, (float)sourceBaseSize, 1.0f, (float)sourceLevel);
-                filterPass(target, source, level, face);
-            }
-        };
-
-        // each level is a 2x2 box of the one above, reduced into probeReduceMap and
-        // copied back, as a pass can't sample the texture it renders to
-        downsampleLevel(probeSourceMap, runtime.captureFramebuffer.getColorTexture(), 0, 0, captureSize);
-        for (int level = 1; level < sourceLevels; level++){
-            downsampleLevel(probeReduceMap, probeSourceMap, level, level - 1, sourceSize);
-            downsampleLevel(probeSourceMap, probeReduceMap, level, level, sourceSize);
-        }
-
-        for (int level = 0; level < levels; level++){
-            const float roughness = (float)level / (float)(levels - 1);
-            for (int face = 0; face < 6; face++){
-                fs_probe_filter.params = Vector4(roughness, (float)face, 64.0f, 0.0f);
-                fs_probe_filter.source = Vector4((float)(size >> level), (float)sourceSize, (float)sourceLevels, 0.0f);
-                filterPass(runtime.filteredMap, probeSourceMap, level, face);
-            }
-        }
-
-        runtime.needFilter = false;
+        if (filterEnvironment(runtime.captureFramebuffer.getColorTexture(), (int)runtime.resolution, environmentFormat(), runtime.filteredMap, nullptr))
+            runtime.needFilter = false;
     }
+}
+
+// Prefilters a capture like IBLEnvironment does a sky texture: a box mip chain of it,
+// then one GGX roughness per level sampled from it, and the irradiance from the same chain.
+bool RenderSystem::filterEnvironment(TextureRender& capture, int captureSize, ColorFormat format, TextureRender& prefiltered, TextureRender* irradiance){
+    loadProbeFilter();
+    if (!probeFilterLoaded)
+        return false;
+
+    const int size = IBLEnvironment::SPECULAR_BASE_SIZE;
+    const int levels = IBLEnvironment::SPECULAR_MIPS;
+    // like IBLEnvironment, the chain starts no larger than the prefiltered map
+    const int sourceSize = std::min(captureSize, size);
+    int sourceLevels = 1;
+    while ((sourceSize >> sourceLevels) > 0)
+        sourceLevels++;
+    // in the capture's format, kept when it already is
+    auto createMap = [format](TextureRender& map, int mapSize, int mapLevels){
+        if (map.isCreated() && map.getColorFormat() == format)
+            return true;
+        map.destroyTexture();
+        return map.createFramebufferTexture(TextureType::TEXTURE_CUBE, false, false, mapSize, mapSize,
+                mapLevels > 1 ? TextureFilter::LINEAR_MIPMAP_LINEAR : TextureFilter::LINEAR, TextureFilter::LINEAR,
+                TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE, format, mapLevels);
+    };
+    if (!probeSourceMap.isCreated() || probeSourceSize != sourceSize || probeSourceMap.getColorFormat() != format){
+        probeSourceMap.destroyTexture();
+        probeReduceMap.destroyTexture();
+        if (!createMap(probeSourceMap, sourceSize, sourceLevels) || !createMap(probeReduceMap, sourceSize, sourceLevels))
+            return false;
+        probeSourceSize = sourceSize;
+    }
+    if (!createMap(prefiltered, size, levels))
+        return false;
+    if (irradiance && !createMap(*irradiance, IBLEnvironment::IRRADIANCE_SIZE, 1))
+        return false;
+
+    ShaderData& sd = probeFilterShader.get()->shaderData;
+    auto filterPass = [&](TextureRender& target, TextureRender& source, int level, int face){
+        probeFilterPassRender.startRenderPass(&target, (size_t)face, level);
+        if (probeFilterRender.beginDraw(PIP_RTT_COLORONLY)){
+            probeFilterRender.addTexture(sd.getTextureIndex(TextureShaderType::PROBESOURCE), ShaderStageType::FRAGMENT, &source);
+            probeFilterRender.applyUniformBlock(probeFilterSlotParams, sizeof(fs_probe_filter_t), &fs_probe_filter);
+            probeFilterRender.draw(0, 3, 1);
+        }
+        probeFilterPassRender.endRenderPass();
+    };
+
+    auto downsampleLevel = [&](TextureRender& target, TextureRender& source, int level, int sourceLevel, int sourceBaseSize){
+        const int levelSize = sourceSize >> level;
+        const int sourceLevelSize = sourceBaseSize >> sourceLevel;
+        const float taps = (float)std::min(16, (sourceLevelSize + levelSize - 1) / levelSize);
+        for (int face = 0; face < 6; face++){
+            fs_probe_filter.params = Vector4(0.0f, (float)face, taps, 1.0f);
+            fs_probe_filter.source = Vector4((float)levelSize, (float)sourceBaseSize, 1.0f, (float)sourceLevel);
+            filterPass(target, source, level, face);
+        }
+    };
+
+    // each level is a 2x2 box of the one above, reduced into probeReduceMap and
+    // copied back, as a pass can't sample the texture it renders to
+    downsampleLevel(probeSourceMap, capture, 0, 0, captureSize);
+    for (int level = 1; level < sourceLevels; level++){
+        downsampleLevel(probeReduceMap, probeSourceMap, level, level - 1, sourceSize);
+        downsampleLevel(probeSourceMap, probeReduceMap, level, level, sourceSize);
+    }
+
+    for (int level = 0; level < levels; level++){
+        const float roughness = (float)level / (float)(levels - 1);
+        for (int face = 0; face < 6; face++){
+            fs_probe_filter.params = Vector4(roughness, (float)face, 64.0f, 0.0f);
+            fs_probe_filter.source = Vector4((float)(size >> level), (float)sourceSize, (float)sourceLevels, 0.0f);
+            filterPass(prefiltered, probeSourceMap, level, face);
+        }
+    }
+
+    if (irradiance){
+        for (int face = 0; face < 6; face++){
+            fs_probe_filter.params = Vector4(0.0f, (float)face, 128.0f, 2.0f);
+            fs_probe_filter.source = Vector4((float)IBLEnvironment::IRRADIANCE_SIZE, (float)sourceSize, (float)sourceLevels, 0.0f);
+            filterPass(*irradiance, probeSourceMap, 0, face);
+        }
+    }
+
+    return true;
 }
 
 void RenderSystem::initShadowAtlasRects(){
@@ -1966,7 +2319,7 @@ void RenderSystem::initShadowPointAtlasRects(){
     for (int s = 0; s < MAX_POINT_SHADOW_ATLAS_SLOTS; s++){
         int col = s % SHADOW_POINT_ATLAS_COLS;
         int row = s / SHADOW_POINT_ATLAS_COLS;
-        fs_point_shadows.atlasRect[s] = Vector4(
+        fs_shadows.pointAtlasRect[s] = Vector4(
             (float)col / (float)SHADOW_POINT_ATLAS_COLS,
             (float)row / (float)SHADOW_POINT_ATLAS_ROWS,
             1.0f / (float)SHADOW_POINT_ATLAS_COLS,
@@ -1998,8 +2351,13 @@ unsigned int RenderSystem::clampShadowAtlasSlotResolution(unsigned int requested
     }
 
     if (requestedResolution > maxSlotResolution){
-        Log::warn("Shadow atlas slot resolution clamped from %u to %u (GPU max texture %d, %dx%d grid)",
-                  requestedResolution, maxSlotResolution, maxTextureSize, atlasCols, atlasRows);
+        // once, every frame asks again
+        static bool warned = false;
+        if (!warned){
+            Log::warn("Shadow atlas slot resolution clamped from %u to %u (GPU max texture %d, %dx%d grid)",
+                      requestedResolution, maxSlotResolution, maxTextureSize, atlasCols, atlasRows);
+            warned = true;
+        }
         return maxSlotResolution;
     }
 
@@ -2143,6 +2501,7 @@ Rect RenderSystem::getShadowPointAtlasSlotRect(int slotIndex) const{
 
 bool RenderSystem::checkPBRFrabebufferUpdate(Material& material){
     return (
+        ShaderTextures::isFramebufferOutdated(material.shaderTextures) ||
         material.baseColorTexture.isFramebufferOutdated() ||
         material.metallicRoughnessTexture.isFramebufferOutdated() ||
         material.normalTexture.isFramebufferOutdated() ||
@@ -2150,16 +2509,19 @@ bool RenderSystem::checkPBRFrabebufferUpdate(Material& material){
         material.emissiveTexture.isFramebufferOutdated() );
 }
 
-bool RenderSystem::checkPBRTextures(Material& material, bool receiveLights){
+bool RenderSystem::checkPBRTextures(const Material& material, const MeshComponent& mesh, const SceneShading& shading){
     bool hasBaseColor = !material.baseColorTexture.empty();
 
+    // lit by lights, or by the environment alone, as getSubmeshShading decides
+    const bool receiveLights = mesh.receiveLights;
+    const bool lit = (shading.lights || ((shading.ibl || shading.reflectionProbes) && mesh.receiveIBL)) && receiveLights;
     bool hasOtherPBRTextures = false;
-    if (hasLights && receiveLights) {
+    if (lit) {
         hasOtherPBRTextures = !material.metallicRoughnessTexture.empty() ||
                               !material.normalTexture.empty() ||
                               !material.occlusionTexture.empty() ||
                               !material.emissiveTexture.empty();
-    } else if (hasLights2D && receiveLights) {
+    } else if (shading.lights2D && receiveLights) {
         // the 2D light path samples only the normal map from the PBR set
         hasOtherPBRTextures = !material.normalTexture.empty();
     }
@@ -2168,73 +2530,25 @@ bool RenderSystem::checkPBRTextures(Material& material, bool receiveLights){
 }
 
 bool RenderSystem::loadPBRTextures(Material& material, ShaderData& shaderData, ObjectRender& render, bool receiveLights){
-    TextureRender* textureRender = NULL;
-    std::pair<int, int> slotTex(-1, -1);
-
-    textureRender = material.baseColorTexture.getRender(&emptyWhite);
-    slotTex = shaderData.getTextureIndex(TextureShaderType::BASECOLOR);
-    if (textureRender){
-        if (!textureRender->isCreated()){
+    // the textures the variant declares, as lights, the environment or 2D lights make it read them
+    auto bind = [&](Texture& texture, TextureShaderType type, TextureRender* fallback){
+        const std::pair<int, int> slot = shaderData.getTextureIndex(type);
+        if (slot.first == -1)
+            return true;
+        TextureRender* textureRender = texture.getRender(fallback);
+        if (textureRender && !textureRender->isCreated())
             return false;
-        }
-        render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
-    }else{
-        render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyWhite);
-    }
+        render.addTexture(slot, ShaderStageType::FRAGMENT, textureRender ? textureRender : fallback);
+        return true;
+    };
 
-    if (hasLights && receiveLights){
-        textureRender = material.metallicRoughnessTexture.getRender(&emptyWhite);
-        slotTex = shaderData.getTextureIndex(TextureShaderType::METALLICROUGHNESS);
-        if (textureRender){
-            if (!textureRender->isCreated()){
-                return false;
-            }
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
-        }else{
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyWhite);
-        }
-
-        textureRender = material.occlusionTexture.getRender(&emptyWhite);
-        slotTex = shaderData.getTextureIndex(TextureShaderType::OCCULSION);
-        if (textureRender){
-            if (!textureRender->isCreated()){
-                return false;
-            }
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
-        }else{
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyWhite);
-        }
-
-        // A missing emissive texture must default to white (glTF: emissive =
-        // emissiveFactor * emissiveTexture, absent texture = 1,1,1,1). The shader
-        // unconditionally multiplies emissiveFactor by this sample for UV meshes, so a
-        // black fallback would silently zero out emissiveFactor when no texture is set.
-        textureRender = material.emissiveTexture.getRender(&emptyWhite);
-        slotTex = shaderData.getTextureIndex(TextureShaderType::EMISSIVE);
-        if (textureRender){
-            if (!textureRender->isCreated()){
-                return false;
-            }
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
-        }else{
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyWhite);
-        }
-    }
-
-    // normal map is sampled by both the 3D lit path and the 2D light path (which
-    // otherwise keeps the unlit shader); addTexture no-ops when the compiled
-    // variant has no u_normalTexture slot
-    if ((hasLights || hasLights2D) && receiveLights){
-        textureRender = material.normalTexture.getRender(&emptyNormal);
-        slotTex = shaderData.getTextureIndex(TextureShaderType::NORMAL);
-        if (textureRender){
-            if (!textureRender->isCreated()){
-                return false;
-            }
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
-        }else{
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyNormal);
-        }
+    // a missing emissive texture is white, as glTF multiplies emissiveFactor by it
+    if (!bind(material.baseColorTexture, TextureShaderType::BASECOLOR, &emptyWhite) ||
+            !bind(material.metallicRoughnessTexture, TextureShaderType::METALLICROUGHNESS, &emptyWhite) ||
+            !bind(material.occlusionTexture, TextureShaderType::OCCULSION, &emptyWhite) ||
+            !bind(material.emissiveTexture, TextureShaderType::EMISSIVE, &emptyWhite) ||
+            !bind(material.normalTexture, TextureShaderType::NORMAL, &emptyNormal)){
+        return false;
     }
 
     if (hasLights && receiveLights){
@@ -2320,7 +2634,7 @@ unsigned int RenderSystem::buildOccluder2DSegments(){
         }
         Entity entity = occluders->getEntity(i);
         Transform* transform = scene->findComponent<Transform>(entity);
-        if (!transform || !transform->visible){
+        if (!transform || !transform->visibleInHierarchy){
             continue;
         }
 
@@ -2433,6 +2747,63 @@ void RenderSystem::destroyOccluder2DPass(){
     shadow2DSlotParams = -1;
     occluder2DBufferCapacity = 0;
     occluder2DLoaded = false;
+}
+
+TextureRender* RenderSystem::getShaderSampler(TextureFilter filter, TextureWrap wrap){
+    const int f = (filter == TextureFilter::NEAREST) ? 0 : (filter == TextureFilter::LINEAR) ? 1 : 2;
+    const int w = (wrap == TextureWrap::REPEAT) ? 0 : (wrap == TextureWrap::MIRRORED_REPEAT) ? 2 : 1;
+
+    return &shaderSamplers[f * 3 + w];
+}
+
+bool RenderSystem::loadShaderTextures(ShaderTextureValues& textures, ShaderData& shaderData, ObjectRender& render){
+    for (const ShaderTextureInfo& parameter : shaderData.textureParameters){
+        const std::pair<int, int> slot = shaderData.getTextureParameterIndex(parameter);
+        if (slot.first == -1)
+            continue;
+
+        TextureRender* fallback = &emptyWhite;
+        if (parameter.type == TextureType::TEXTURE_CUBE){
+            fallback = (parameter.defaultTexture == ShaderTextureDefault::WHITE) ? &emptyCubeWhite : &emptyCubeBlack;
+        }else if (parameter.defaultTexture == ShaderTextureDefault::BLACK){
+            fallback = &emptyBlack;
+        }else if (parameter.defaultTexture == ShaderTextureDefault::NORMAL){
+            fallback = &emptyNormal;
+        }
+
+        const bool mipmapped = parameter.filter != TextureFilter::NEAREST && parameter.filter != TextureFilter::LINEAR;
+        TextureRender* textureRender = NULL;
+        Texture levels; // keeps the copy alive while it loads
+        for (auto& texture : textures){
+            if (texture.first == parameter.name){
+                if (!texture.second.empty() && !texture.second.isFramebuffer() && texture.second.getType() != parameter.type){
+                    Log::warn("Shader texture '%s' is not of the type its parameter declares", parameter.name.c_str());
+                    break;
+                }
+                // a mipmapped copy for trilinear sampling
+                const TextureFilter own = texture.second.getMinFilter();
+                if (mipmapped && !texture.second.isFramebuffer() && (own == TextureFilter::NEAREST || own == TextureFilter::LINEAR)){
+                    levels = texture.second;
+                    levels.setMinFilter(TextureFilter::LINEAR_MIPMAP_LINEAR);
+                    textureRender = levels.getRender(nullptr);
+                    // nothing else holds the copy, and the pool drops what nothing holds
+                    if (textureRender)
+                        shaderLevelTextures[levels.getRenderId()] = levels;
+                }
+                if (!textureRender){
+                    textureRender = texture.second.getRender(fallback);
+                }
+                break;
+            }
+        }
+        if (textureRender && !textureRender->isCreated()){
+            return false;
+        }
+
+        render.addTexture(slot, parameter.stage, textureRender ? textureRender : fallback, getShaderSampler(parameter.filter, parameter.wrap));
+    }
+
+    return true;
 }
 
 bool RenderSystem::loadDepthTexture(Material& material, ShaderData& shaderData, ObjectRender& render){
@@ -2572,13 +2943,16 @@ RenderSystem::TerrainDetailArray* RenderSystem::getTerrainDetailArray(Entity ent
         minFilter = TextureFilter::LINEAR_MIPMAP_LINEAR;
     }
 
+    auto matches = [&](const TerrainDetailArray& other){
+        return other.sliceKeys == sliceKeys && other.minFilter == minFilter && other.magFilter == sampled->getMagFilter() &&
+               other.wrapU == sampled->getWrapU() && other.wrapV == sampled->getWrapV();
+    };
+
     auto it = terrainDetailArrays.find(entity);
     if (it != terrainDetailArrays.end()){
-        const TerrainDetailArray& cached = it->second;
-        if (cached.sliceKeys == sliceKeys && cached.minFilter == minFilter && cached.magFilter == sampled->getMagFilter() &&
-            cached.wrapU == sampled->getWrapU() && cached.wrapV == sampled->getWrapV()){
+        if (matches(it->second)){
             // A set that could not be built is remembered, not retried every frame
-            return cached.failed ? NULL : &it->second;
+            return it->second.failed ? NULL : &it->second;
         }
         destroyTerrainDetailArray(entity);
     }
@@ -2596,6 +2970,19 @@ RenderSystem::TerrainDetailArray* RenderSystem::getTerrainDetailArray(Entity ent
         entry.failed = failed;
         return entry;
     };
+
+    std::shared_ptr<TextureRender> shared;
+    for (const auto& entry : terrainDetailArrays){
+        if (!entry.second.failed && matches(entry.second)){
+            shared = entry.second.render;
+            break;
+        }
+    }
+    if (shared){
+        TerrainDetailArray& detail = remember(false);
+        detail.render = shared;
+        return &detail;
+    }
 
     // A map shared by several layers is read once, and the array takes the largest of them
     std::map<std::string, TextureData> sources;
@@ -2701,7 +3088,8 @@ RenderSystem::TerrainDetailArray* RenderSystem::getTerrainDetailArray(Entity ent
     }
 
     TerrainDetailArray& detail = remember(false);
-    if (!detail.render.createTexture("terrain|detail|" + std::to_string(entity), width, height,
+    detail.render = std::make_shared<TextureRender>();
+    if (!detail.render->createTexture("terrain|detail|" + std::to_string(entity), width, height,
             ColorFormat::RGBA, TextureType::TEXTURE_ARRAY, (int)sliceKeys.size(), data.data(), size.data(),
             minFilter, sampled->getMagFilter(), sampled->getWrapU(), sampled->getWrapV())){
         detail.failed = true;
@@ -2714,7 +3102,10 @@ RenderSystem::TerrainDetailArray* RenderSystem::getTerrainDetailArray(Entity ent
 void RenderSystem::destroyTerrainDetailArray(Entity entity){
     auto it = terrainDetailArrays.find(entity);
     if (it != terrainDetailArrays.end()){
-        it->second.render.destroyTexture();
+        // the last terrain using it
+        if (it->second.render.use_count() == 1){
+            it->second.render->destroyTexture();
+        }
         terrainDetailArrays.erase(it);
     }
 }
@@ -2774,12 +3165,13 @@ bool RenderSystem::loadTerrainTextures(Entity entity, TerrainComponent& terrain,
     // The array comes first: how deep it came out is what decides which blend maps may
     // weight anything, and the white fallback is a single slice.
     TerrainDetailArray* detail = getTerrainDetailArray(entity, terrain);
-    const bool arrayCreated = detail && detail->render.isCreated();
+    const bool arrayCreated = detail && detail->render->isCreated();
     slotTex = shaderData.getTextureIndex(TextureShaderType::TERRAINDETAIL);
-    render.addTexture(slotTex, ShaderStageType::FRAGMENT, arrayCreated ? &detail->render : &emptyArrayWhite);
+    render.addTexture(slotTex, ShaderStageType::FRAGMENT, arrayCreated ? detail->render.get() : &emptyArrayWhite);
 
     // The rest bind black, which weights none of their layers
     const int coveredMaps = arrayCreated ? detail->colorSlices / 3 : 0;
+    TextureRender* blendSampler = &emptyBlack;    // the first map's, shared by all
     for (int m = 0; m < MAX_TERRAIN_BLENDMAPS; m++){
         const bool covered = m < coveredMaps && m < static_cast<int>(terrain.blendMaps.size());
         textureRender = covered ? terrain.blendMaps[m].getRender(&emptyBlack) : NULL;
@@ -2788,9 +3180,11 @@ bool RenderSystem::loadTerrainTextures(Entity entity, TerrainComponent& terrain,
             if (!textureRender->isCreated()){
                 return false;
             }
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender);
+            if (m == 0)
+                blendSampler = textureRender;
+            render.addTexture(slotTex, ShaderStageType::FRAGMENT, textureRender, blendSampler);
         }else{
-            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyBlack);
+            render.addTexture(slotTex, ShaderStageType::FRAGMENT, &emptyBlack, blendSampler);
         }
     }
 
@@ -2897,8 +3291,262 @@ void RenderSystem::setDisableFixedResolution(bool disableFixedResolution){
     this->disableFixedResolution = disableFixedResolution;
 }
 
-void RenderSystem::setWaterPaused(bool waterPaused){
-    this->waterPaused = waterPaused;
+void RenderSystem::setAnimationPaused(bool animationPaused){
+    this->animationPaused = animationPaused;
+}
+
+void RenderSystem::resetAnimationTime(){
+    animationTime = 0.0;
+}
+
+RenderSystem::SceneShading RenderSystem::getSceneShading() const{
+    SceneShading shading;
+    shading.lights = hasLights;
+    shading.shadows = hasShadows;
+    shading.onlyDirectionalLights = onlyDirectionalLights;
+    shading.fog = hasFog;
+    shading.fogSky = hasFogSky;
+    shading.ibl = hasIBL;
+    shading.reflectionProbes = hasReflectionProbes;
+    shading.waterDepth = hasWaterDepth;
+    shading.lights2D = hasLights2D;
+    shading.shadows2D = hasShadows2D;
+    return shading;
+}
+
+RenderSystem::SceneShading RenderSystem::getAuthoredSceneShading() const{
+    SceneShading shading;
+
+    // as checkLightsAndShadow and update do
+    auto lights = scene->getComponentArray<LightComponent>();
+    shading.lights = scene->getLightState() == LightState::ON || (scene->getLightState() == LightState::AUTO && lights->size() > 0);
+    for (size_t i = 0; i < lights->size(); i++){
+        shading.shadows = shading.shadows || lights->getComponentFromIndex(i).shadows;
+    }
+    shading.onlyDirectionalLights = shading.lights && allLightsDirectional(scene);
+
+    // the project draws the fog the editor can hide
+    auto fogs = scene->getComponentArray<FogComponent>();
+    shading.fog = fogs->size() > 0;
+
+    // as updateSkyEnvironment, which makes the maps of a cube sky, and captureSky those of a shader sky
+    auto skys = scene->getComponentArray<SkyComponent>();
+    if (skys->size() > 0){
+        const SkyComponent& sky = skys->getComponentFromIndex(0);
+        shading.ibl = isSkyCaptured(sky) || (!sky.texture.empty() && sky.texture.getNumFaces() == 6);
+        shading.fogSky = shading.fog && fogs->getComponentFromIndex(0).skyBlend > 0.0f;
+    }
+    shading.reflectionProbes = scene->getComponentArray<ReflectionProbeComponent>()->size() > 0;
+
+    // a shader that reads the depth is only known once built
+    auto waters = scene->getComponentArray<WaterComponent>();
+    for (size_t i = 0; i < waters->size(); i++){
+        shading.waterDepth = shading.waterDepth || waters->getComponentFromIndex(i).depthEffects;
+    }
+
+    // as loadLights2D
+    auto lights2d = scene->getComponentArray<Light2DComponent>();
+    auto occluders = scene->getComponentArray<Occluder2DComponent>();
+    shading.lights2D = lights2d->size() > 0;
+    bool anyOccluder = false;
+    for (size_t i = 0; i < occluders->size(); i++){
+        anyOccluder = anyOccluder || occluders->getComponentFromIndex(i).enabled;
+    }
+    for (size_t i = 0; anyOccluder && i < lights2d->size() && i < MAX_LIGHTS_2D; i++){
+        shading.shadows2D = shading.shadows2D || lights2d->getComponentFromIndex(i).shadows;
+    }
+
+    return shading;
+}
+
+RenderSystem::SubmeshAttributes RenderSystem::getSubmeshAttributes(const MeshComponent& mesh, int submeshIndex, bool skinned){
+    const Submesh& submesh = mesh.submeshes[submeshIndex];
+    SubmeshAttributes attributes;
+
+    const auto scan = [&attributes](const std::map<AttributeType, Attribute>& list){
+        for (auto const& attr : list){
+            if (attr.first == AttributeType::TEXCOORD1){
+                attributes.texCoord1 = true;
+            }
+            if (attr.first == AttributeType::TEXCOORD2){
+                attributes.texCoord2 = true;
+            }
+            if (attr.first == AttributeType::NORMAL){
+                attributes.normal = true;
+            }
+            if (attr.first == AttributeType::TANGENT){
+                attributes.tangent = true;
+            }
+            if (attr.first == AttributeType::COLOR){
+                if (attr.second.getElements() == 3){
+                    attributes.vertexColor3 = true;
+                }else{
+                    attributes.vertexColor4 = true;
+                }
+            }
+            if (attr.first == AttributeType::BONEIDS || attr.first == AttributeType::BONEWEIGHTS){
+                attributes.skinning = true;
+            }
+            if (attr.first == AttributeType::MORPHTARGET0){
+                attributes.morphTarget = true;
+            }
+            if (attr.first == AttributeType::MORPHNORMAL0){
+                attributes.morphNormal = true;
+            }
+            if (attr.first == AttributeType::MORPHTANGENT0){
+                attributes.morphTangent = true;
+            }
+        }
+    };
+    // the buffers loadMesh creates
+    if (mesh.buffer.getSize() > 0 && mesh.buffer.isRenderAttributes()){
+        scan(mesh.buffer.getAttributes());
+    }
+    if (mesh.indices.getSize() > 0 && mesh.indices.isRenderAttributes()){
+        scan(mesh.indices.getAttributes());
+    }
+    for (int i = 0; i < mesh.numExternalBuffers; i++){
+        if (mesh.eBuffers[i].isRenderAttributes()){
+            scan(mesh.eBuffers[i].getAttributes());
+        }
+    }
+    scan(submesh.attributes);
+
+    // without a SkinComponent there is no palette, so the mesh draws in its bind pose
+    if (!skinned){
+        attributes.skinning = false;
+    }
+    attributes.normalMap = !submesh.material.normalTexture.empty();
+
+    return attributes;
+}
+
+RenderSystem::SubmeshShading RenderSystem::getSubmeshShading(Entity entity, const MeshComponent& mesh, int submeshIndex, const SubmeshAttributes& attributes, const SceneShading& shading, const InstancedMeshComponent* instmesh, const TerrainComponent* terrain) const{
+    const Submesh& submesh = mesh.submeshes[submeshIndex];
+    const Material& material = submesh.material;
+    SubmeshShading sh;
+
+    bool hasPBRTextures = checkPBRTextures(material, mesh, shading);
+
+    sh.mirror = (scene->findComponent<MirrorComponent>(entity) != NULL);
+
+    if (attributes.texCoord1 && hasPBRTextures){
+        sh.hasTexture1 = true;
+    }
+    // second UV set: only when both UV attributes and PBR textures are present
+    // (never for terrain, which generates its UVs in the shader)
+    if (attributes.texCoord1 && attributes.texCoord2 && hasPBRTextures){
+        sh.hasTexture2 = true;
+    }
+    if (terrain && (!terrain->blendMaps.empty() || hasPBRTextures)){
+        sh.hasTexture1 = true;
+    }
+    // Painted layers that bring their own surface need the wider terrain path; a
+    // terrain of plain color layers keeps the cheaper one it always had.
+    sh.terrainSurface = terrain && hasTerrainSurfaceLayers(*terrain);
+    sh.useIBL = (shading.ibl || shading.reflectionProbes) && mesh.receiveIBL;
+    if ((shading.lights || sh.useIBL) && mesh.receiveLights){
+        sh.punctual = shading.lights;
+        sh.ibl = sh.useIBL;
+
+        // a mesh without normals gets flat ones from the shader
+        sh.hasNormal = attributes.normal;
+        if (sh.hasNormal && attributes.tangent){
+            sh.hasTangent = true;
+        }
+        if (attributes.normalMap){
+            sh.hasNormalMap = true;
+        }
+        if (shading.shadows && mesh.receiveShadows){
+            sh.receiveShadows = true;
+        }
+    }else{
+        sh.unlit = true;
+    }
+
+    // dedicated 2D light path: composes with MATERIAL_UNLIT (sprites keep the
+    // cheap unlit shader; accumulated 2D light multiplies the base color) and
+    // with the lit path in mixed scenes (contributions add)
+    bool useLight2D = shading.lights2D && mesh.receiveLights;
+    sh.light2d = useLight2D;
+    sh.shadows2d = useLight2D && shading.shadows2D && mesh.receiveShadows;
+    if (useLight2D){
+        sh.hasNormal = attributes.normal;
+        // the 2D lighting reads tangents only for a normal map
+        if (sh.hasNormal && attributes.tangent && attributes.normalMap){
+            sh.hasTangent = true;
+        }
+        if (attributes.normalMap){
+            sh.hasNormalMap = true;
+        }
+    }
+
+    // screen-space AO modulates ambient/indirect light on lit submeshes.
+    sh.gtao = scene->isGTAOEnabled() && !sh.unlit && (sh.punctual || sh.ibl);
+    sh.alphaMask = material.alphaMode == MaterialAlphaMode::MASK;
+    sh.alphaOpaque = material.alphaMode == MaterialAlphaMode::ALPHA_OPAQUE;
+    // AUTO + textureShadow preserves the legacy opt-in for editor-created
+    // materials; explicit glTF modes derive the depth behavior from alphaMode.
+    sh.depthAlphaMask = usesAlphaMask(material, submesh.textureShadow);
+    sh.depthTexture = sh.depthAlphaMask && attributes.texCoord1 && !material.baseColorTexture.empty();
+
+    // Opted in per field, not per band, so emptying the band (editor preview) neither
+    // rebuilds the shader nor drops the variant from an export.
+    sh.instanceFade = instmesh && instmesh->distanceFade;
+    // the material's shader, else the scene's; none for terrain
+    if (!terrain){
+        sh.materialShader = material.shader.empty() ? scene->getDefaultCustomShader(ShaderType::MESH) : material.shader;
+    }
+    sh.shaderFileId = ShaderPool::registerCustomShader(sh.materialShader);
+    // what its hooks can read of the mesh, the same in every pass
+    const bool hooks = !sh.materialShader.empty();
+    sh.hookUV1 = hooks && attributes.texCoord1;
+    sh.hookNormals = hooks && attributes.normal;
+    sh.hookColor3 = hooks && attributes.vertexColor3;
+    sh.hookColor4 = hooks && attributes.vertexColor4;
+    sh.hookUV2 = hooks && attributes.texCoord2;
+    sh.hookTangents = sh.hookNormals && attributes.tangent;
+    sh.properties = ShaderPool::getMeshProperties(
+                    sh.unlit, sh.hasTexture1, sh.hasTexture2, sh.punctual,
+                    sh.receiveShadows, sh.hasNormal, sh.hasNormalMap,
+                    sh.hasTangent, attributes.vertexColor3, attributes.vertexColor4, submesh.hasTextureRect,
+                    shading.fog, attributes.skinning, attributes.morphTarget, attributes.morphNormal, attributes.morphTangent,
+                    (terrain)?true:false, (instmesh)?true:false, sh.ibl, sh.mirror, sh.gtao, sh.light2d, sh.shadows2d,
+                    sh.alphaMask, sh.alphaOpaque, sh.instanceFade, sh.terrainSurface, sh.hookUV1 && !sh.hasTexture1, sh.hookNormals && !sh.hasNormal,
+                    sh.hookUV2 && !sh.hasTexture2);
+    // 'Fsk': the fog takes the sky's color, from a map the sky's own lighting would bring
+    if (shading.fog && shading.fogSky && !sh.ibl){
+        sh.properties |= 1u << 5;
+    }
+    // 'Dlo': without the point/spot paths
+    if (sh.punctual && shading.onlyDirectionalLights){
+        sh.properties |= 1u << 28;
+    }
+
+    // the depth shader feeds shadow maps (casters) and the depth pre-pass
+    sh.depthPass = (shading.shadows && mesh.castShadows) || scene->isGTAOEnabled() || scene->isDepthPrepassEnabled() || shading.waterDepth;
+    sh.depthProperties = ShaderPool::getDepthMeshProperties(
+        sh.depthTexture, attributes.skinning, attributes.morphTarget,
+        attributes.morphNormal, attributes.morphTangent, (terrain)?true:false, (instmesh)?true:false,
+        sh.depthAlphaMask, sh.instanceFade, sh.hookUV1, sh.hookNormals, sh.hookColor3, sh.hookColor4, sh.hookUV2, sh.hookTangents,
+        sh.depthTexture && submesh.hasTextureRect && !terrain);
+
+    // the G-buffer shader feeds the SSR geometry pass (MRT: packed depth + view-space
+    // normal/roughness/metallic). Built only when SSR is enabled (it needs normals).
+    sh.gbuffer = scene->isSSREnabled();
+    bool gbufferHasBaseColorTex = !material.baseColorTexture.empty();
+    bool gbufferHasMRTex = !material.metallicRoughnessTexture.empty();
+    // the color pass's baked occlusion, on the same UV set
+    bool gbufferHasOcclusionTex = !terrain && sh.hasTexture1 && !material.occlusionTexture.empty();
+    bool gbufferOcclusionUV2 = sh.hasTexture2 && material.occlusionTexCoord == 1;
+    sh.gbufferProperties = ShaderPool::getGBufferMeshProperties(
+        gbufferHasBaseColorTex, attributes.normal, attributes.skinning,
+        attributes.morphTarget, attributes.morphNormal, attributes.morphTangent,
+        (terrain)?true:false, (instmesh)?true:false, gbufferHasMRTex, sh.terrainSurface && attributes.normal,
+        gbufferHasOcclusionTex, gbufferOcclusionUV2, sh.hookUV1, sh.hookColor3, sh.hookColor4, sh.hookUV2, sh.hookTangents,
+        (gbufferHasBaseColorTex || gbufferHasMRTex || gbufferHasOcclusionTex) && submesh.hasTextureRect && !terrain);
+
+    return sh;
 }
 
 bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelines, InstancedMeshComponent* instmesh, TerrainComponent* terrain){
@@ -3026,237 +3674,65 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
     }
 
     SkinComponent* skin = findComponent<SkinComponent>(scene, entity, signature);
+    const SceneShading shading = getSceneShading();
 
     for (int i = 0; i < mesh.numSubmeshes; i++){
 
         ObjectRender& render = mesh.submeshes[i].render;
 
-        // These flags are derived from the current buffers/attributes below. Reset all
-        // of them before rescanning: model reloads can replace and reorder submeshes,
-        // so retaining a flag from the previous slot may select a shader attribute
-        // that the rebuilt submesh does not provide.
-        mesh.submeshes[i].hasTexCoord1 = false;
-        mesh.submeshes[i].hasTexCoord2 = false;
-        mesh.submeshes[i].hasNormal = false;
-        mesh.submeshes[i].hasNormalMap = false;
-        mesh.submeshes[i].hasTangent = false;
-        mesh.submeshes[i].hasVertexColor3 = false;
-        mesh.submeshes[i].hasVertexColor4 = false;
-        mesh.submeshes[i].hasSkinning = false;
-        mesh.submeshes[i].hasMorphTarget = false;
-        mesh.submeshes[i].hasMorphNormal = false;
-        mesh.submeshes[i].hasMorphTangent = false;
-
         render.beginLoad(mesh.submeshes[i].primitiveType);
 
-        bool hasPBRTextures = checkPBRTextures(mesh.submeshes[i].material, mesh.receiveLights);
+        // from the current buffers: a model reload can replace and reorder submeshes
+        const SubmeshAttributes attributes = getSubmeshAttributes(mesh, i, skin != nullptr);
+        mesh.submeshes[i].hasTexCoord1 = attributes.texCoord1;
+        mesh.submeshes[i].hasTexCoord2 = attributes.texCoord2;
+        mesh.submeshes[i].hasNormal = attributes.normal;
+        mesh.submeshes[i].hasNormalMap = attributes.normalMap;
+        mesh.submeshes[i].hasTangent = attributes.tangent;
+        mesh.submeshes[i].hasVertexColor3 = attributes.vertexColor3;
+        mesh.submeshes[i].hasVertexColor4 = attributes.vertexColor4;
+        mesh.submeshes[i].hasSkinning = attributes.skinning;
+        mesh.submeshes[i].hasMorphTarget = attributes.morphTarget;
+        mesh.submeshes[i].hasMorphNormal = attributes.morphNormal;
+        mesh.submeshes[i].hasMorphTangent = attributes.morphTangent;
 
-        for (auto const& buf : buffers){
-            if (buf.second->isRenderAttributes()) {
-                for (auto const &attr : buf.second->getAttributes()) {
-                    if (attr.first == AttributeType::TEXCOORD1){
-                        mesh.submeshes[i].hasTexCoord1 = true;
-                    }
-                    if (attr.first == AttributeType::TEXCOORD2){
-                        mesh.submeshes[i].hasTexCoord2 = true;
-                    }
-                    if (attr.first == AttributeType::NORMAL){
-                        mesh.submeshes[i].hasNormal = true;
-                    }
-                    if (attr.first == AttributeType::TANGENT){
-                        mesh.submeshes[i].hasTangent = true;
-                    }
-                    if (attr.first == AttributeType::COLOR){
-                        if (attr.second.getElements() == 3){
-                            mesh.submeshes[i].hasVertexColor3 = true;
-                        }else{
-                            mesh.submeshes[i].hasVertexColor4 = true;
-                        }
-                    }
-                    if (attr.first == AttributeType::BONEIDS || attr.first == AttributeType::BONEWEIGHTS){
-                        mesh.submeshes[i].hasSkinning = true;
-                    }
-                    if (attr.first == AttributeType::MORPHTARGET0){
-                        mesh.submeshes[i].hasMorphTarget = true;
-                    }
-                    if (attr.first == AttributeType::MORPHNORMAL0){
-                        mesh.submeshes[i].hasMorphNormal = true;
-                    }
-                    if (attr.first == AttributeType::MORPHTANGENT0){
-                        mesh.submeshes[i].hasMorphTangent = true;
-                    }
-                }
-            }
-        }
-        for (auto const& attr : mesh.submeshes[i].attributes){
-            if (attr.first == AttributeType::TEXCOORD1){
-                mesh.submeshes[i].hasTexCoord1 = true;
-            }
-            if (attr.first == AttributeType::TEXCOORD2){
-                mesh.submeshes[i].hasTexCoord2 = true;
-            }
-            if (attr.first == AttributeType::NORMAL){
-                mesh.submeshes[i].hasNormal = true;
-            }
-            if (attr.first == AttributeType::TANGENT){
-                mesh.submeshes[i].hasTangent = true;
-            }
-            if (attr.first == AttributeType::COLOR){
-                if (attr.second.getElements() == 3){
-                    mesh.submeshes[i].hasVertexColor3 = true;
-                }else{
-                    mesh.submeshes[i].hasVertexColor4 = true;
-                }
-            }
-            if (attr.first == AttributeType::BONEIDS || attr.first == AttributeType::BONEWEIGHTS){
-                mesh.submeshes[i].hasSkinning = true;
-            }
-            if (attr.first == AttributeType::MORPHTARGET0){
-                mesh.submeshes[i].hasMorphTarget = true;
-            }
-            if (attr.first == AttributeType::MORPHNORMAL0){
-                mesh.submeshes[i].hasMorphNormal = true;
-            }
-            if (attr.first == AttributeType::MORPHTANGENT0){
-                mesh.submeshes[i].hasMorphTangent = true;
-            }
-        }
-        // without a SkinComponent there is no palette, so the mesh draws in its bind pose
-        if (!skin){
-            mesh.submeshes[i].hasSkinning = false;
-        }
-
-        if (!mesh.submeshes[i].material.normalTexture.empty()){
-            mesh.submeshes[i].hasNormalMap = true;
-        }
-
-        bool p_unlit = false;
-        bool p_punctual = false;
-        bool p_ibl = false;
-        bool p_mirror = (scene->findComponent<MirrorComponent>(entity) != NULL);
-        bool p_hasTexture1 = false;
-        bool p_hasTexture2 = false;
-        bool p_hasNormalMap = false;
-        bool p_hasNormal = false;
-        bool p_hasTangent = false;
-        bool p_receiveShadows = false;
-
-        if (mesh.submeshes[i].hasTexCoord1 && hasPBRTextures){
-            p_hasTexture1 = true;
-        }
-        // second UV set: only when both UV attributes and PBR textures are present
-        // (never for terrain, which generates its UVs in the shader)
-        if (mesh.submeshes[i].hasTexCoord1 && mesh.submeshes[i].hasTexCoord2 && hasPBRTextures){
-            p_hasTexture2 = true;
-        }
-        if (terrain && (!terrain->blendMaps.empty() || hasPBRTextures)){
-            p_hasTexture1 = true;
-        }
-        // Painted layers that bring their own surface need the wider terrain path; a
-        // terrain of plain color layers keeps the cheaper one it always had.
-        const bool p_terrainSurface = terrain && hasTerrainSurfaceLayers(*terrain);
-        bool useIBL = (hasIBL || hasReflectionProbes) && mesh.receiveIBL;
-        if ((hasLights || useIBL) && mesh.receiveLights){
-            p_punctual = hasLights;
-            p_ibl = useIBL;
-
-            // a mesh without normals gets flat ones from the shader
-            p_hasNormal = mesh.submeshes[i].hasNormal;
-            if (p_hasNormal && mesh.submeshes[i].hasTangent){
-                p_hasTangent = true;
-            }
-            if (mesh.submeshes[i].hasNormalMap){
-                p_hasNormalMap = true;
-            }
-            if (hasShadows && mesh.receiveShadows){
-                p_receiveShadows = true;
-            }
-        }else{
-            p_unlit = true;
-        }
-
-        // dedicated 2D light path: composes with MATERIAL_UNLIT (sprites keep the
-        // cheap unlit shader; accumulated 2D light multiplies the base color) and
-        // with the lit path in mixed scenes (contributions add)
-        bool useLight2D = hasLights2D && mesh.receiveLights;
-        bool p_light2d = useLight2D;
-        bool p_shadows2d = useLight2D && hasShadows2D && mesh.receiveShadows;
-        if (useLight2D){
-            p_hasNormal = mesh.submeshes[i].hasNormal;
-            // the 2D lighting reads tangents only for a normal map
-            if (p_hasNormal && mesh.submeshes[i].hasTangent && mesh.submeshes[i].hasNormalMap){
-                p_hasTangent = true;
-            }
-            if (mesh.submeshes[i].hasNormalMap){
-                p_hasNormalMap = true;
-            }
-        }
-
+        const SubmeshShading sh = getSubmeshShading(entity, mesh, i, attributes, shading, instmesh, terrain);
         // remember whether this submesh's lit shader applies IBL specular, so the SSR
         // G-buffer can flag those pixels for the energy-conserving composite
-        mesh.submeshes[i].hasIBL = p_ibl;
-
-        // screen-space AO modulates ambient/indirect light on lit submeshes.
-        bool p_ssao = scene->isSSAOEnabled() && !p_unlit && (p_punctual || p_ibl);
-        bool p_alphaMask = mesh.submeshes[i].material.alphaMode == MaterialAlphaMode::MASK;
-        bool p_alphaOpaque = mesh.submeshes[i].material.alphaMode == MaterialAlphaMode::ALPHA_OPAQUE;
-        // AUTO + textureShadow preserves the legacy opt-in for editor-created
-        // materials; explicit glTF modes derive the depth behavior from alphaMode.
-        bool p_depthAlphaMask = usesAlphaMask(mesh.submeshes[i].material, mesh.submeshes[i].textureShadow);
-        bool p_depthTexture = p_depthAlphaMask && mesh.submeshes[i].hasTexCoord1 &&
-            !mesh.submeshes[i].material.baseColorTexture.empty();
-
-        // Opted in per field, not per band, so emptying the band (editor preview) neither
-        // rebuilds the shader nor drops the variant from an export.
-        const bool p_instanceFade = instmesh && instmesh->distanceFade;
-        mesh.submeshes[i].shaderProperties = ShaderPool::getMeshProperties(
-                        p_unlit, p_hasTexture1, p_hasTexture2, p_punctual,
-                        p_receiveShadows, p_hasNormal, p_hasNormalMap,
-                        p_hasTangent, mesh.submeshes[i].hasVertexColor3, mesh.submeshes[i].hasVertexColor4, mesh.submeshes[i].hasTextureRect,
-                        hasFog, mesh.submeshes[i].hasSkinning, mesh.submeshes[i].hasMorphTarget, mesh.submeshes[i].hasMorphNormal, mesh.submeshes[i].hasMorphTangent,
-                        (terrain)?true:false, (instmesh)?true:false, p_ibl, p_mirror, p_ssao, p_light2d, p_shadows2d,
-                        p_alphaMask, p_alphaOpaque, p_instanceFade, p_terrainSurface);
-        // a user-forked main shader overrides the built-in Mesh shader; the variant
-        // (#define) system, depth/gbuffer passes and bind-slots are unchanged.
-        // Priority: component customShader > scene default shader > built-in (empty)
-        const std::string& meshShaderSrc = mesh.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::MESH) : mesh.customShader;
-        const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::MESH, mesh.customShader);
-        mesh.submeshes[i].customShaderId = ShaderPool::registerCustomShader(meshShaderSrc);
-        // 'Dlo': built-in shader without the point/spot paths
-        if (p_punctual && meshShaderSrc.empty() && onlyDirectionalLights){
-            mesh.submeshes[i].shaderProperties |= 1u << 28;
-        }
+        mesh.submeshes[i].hasIBL = sh.ibl;
+        const std::string& ownShader = mesh.submeshes[i].material.shader;
+        const std::string& materialShader = sh.materialShader;
+        const uint16_t shaderFileId = sh.shaderFileId;
+        mesh.submeshes[i].shaderProperties = sh.properties;
+        const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::MESH, ownShader);
+        mesh.submeshes[i].shaderFileId = shaderFileId;
+        mesh.submeshes[i].customShaderId = shaderFileId;
         mesh.submeshes[i].shader = ShaderPool::get(ShaderType::MESH, mesh.submeshes[i].shaderProperties, mesh.submeshes[i].customShaderId);
-        // the depth shader feeds shadow maps (casters) and the SSAO depth pre-pass
-        // (SSR uses its own G-buffer shader, built below). A depth fork is built even
-        // without a pass, so its uniforms and build errors show up in the editor.
+        // the depth shader feeds shadow maps (casters) and the depth pre-pass
+        // (SSR uses its own G-buffer shader, built below)
         const bool needPrepass = scene->isDepthPrepassEnabled();
-        bool needDepthPass = (hasShadows && mesh.castShadows) || scene->isSSAOEnabled() || needPrepass || hasWaterDepth;
-        if (needDepthPass || !mesh.customDepthShader.empty()){
-            mesh.submeshes[i].depthShaderProperties = ShaderPool::getDepthMeshProperties(
-                p_depthTexture, mesh.submeshes[i].hasSkinning, mesh.submeshes[i].hasMorphTarget,
-                mesh.submeshes[i].hasMorphNormal, mesh.submeshes[i].hasMorphTangent, (terrain)?true:false, (instmesh)?true:false,
-                p_depthAlphaMask, p_instanceFade);
-            mesh.submeshes[i].customDepthShaderId = ShaderPool::registerCustomShader(mesh.customDepthShader);
+        if (sh.depthPass){
+            mesh.submeshes[i].depthShaderProperties = sh.depthProperties;
+            mesh.submeshes[i].customDepthShaderId = shaderFileId;
             mesh.submeshes[i].depthShader = ShaderPool::get(ShaderType::DEPTH, mesh.submeshes[i].depthShaderProperties, mesh.submeshes[i].customDepthShaderId);
             if (!mesh.submeshes[i].depthShader->isCreated()){
                 // same fallback as the main shader below
                 if (mesh.submeshes[i].customDepthShaderId != 0 &&
                     ShaderPool::isShaderBuildFailed(ShaderType::DEPTH, mesh.submeshes[i].depthShaderProperties, mesh.submeshes[i].customDepthShaderId)){
-                    Log::error("Custom depth shader '%s' failed to compile; rendering '%s' with the built-in shader",
-                               mesh.customDepthShader.c_str(), scene->getEntityName(entity).c_str());
+                    Log::error("Shader '%s' failed to compile in the depth pass; rendering '%s' with the built-in shader",
+                               ShaderPool::getCustomShaderName(mesh.submeshes[i].customDepthShaderId).c_str(), scene->getEntityName(entity).c_str());
                     mesh.submeshes[i].customDepthShaderId = 0;
                     mesh.submeshes[i].depthShader = ShaderPool::get(ShaderType::DEPTH, mesh.submeshes[i].depthShaderProperties, 0);
                 }
                 if (!mesh.submeshes[i].depthShader->isCreated())
                     return false;
             }
-            // custom blocks of a forked depth shader, sharing the mesh values
+            // the depth shader's parameters, sharing the mesh values
             ShaderData& depthShaderData = mesh.submeshes[i].depthShader.get()->shaderData;
-            mesh.submeshes[i].customVSDepthParams.resolve(depthShaderData, "u_vs_customParams");
-            mesh.submeshes[i].customFSDepthParams.resolve(depthShaderData, "u_fs_customParams");
-            mesh.submeshes[i].customVSDepthParams.writeValues(mesh.shaderUniforms, inheritedUniforms);
-            mesh.submeshes[i].customFSDepthParams.writeValues(mesh.shaderUniforms, inheritedUniforms);
+            mesh.submeshes[i].depthParamsVS.resolve(depthShaderData, "u_vs_params", ShaderStageType::VERTEX);
+            mesh.submeshes[i].depthParamsFS.resolve(depthShaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+            mesh.submeshes[i].depthParamsVS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
+            mesh.submeshes[i].depthParamsFS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
         }else if (mesh.submeshes[i].depthShader){
             // a reload keeps the handle; release it with the key it was taken with
             mesh.submeshes[i].depthShader.reset();
@@ -3265,30 +3741,30 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
         }
         // the G-buffer shader feeds the SSR geometry pass (MRT: packed depth + view-space
         // normal/roughness/metallic). Built only when SSR is enabled (it needs normals).
-        if (scene->isSSREnabled()){
-            bool gbufferHasBaseColorTex = !mesh.submeshes[i].material.baseColorTexture.empty();
-            bool gbufferHasMRTex = !mesh.submeshes[i].material.metallicRoughnessTexture.empty();
-            // the color pass's baked occlusion, on the same UV set
-            bool gbufferHasOcclusionTex = !terrain && p_hasTexture1 && !mesh.submeshes[i].material.occlusionTexture.empty();
-            bool gbufferOcclusionUV2 = p_hasTexture2 && mesh.submeshes[i].material.occlusionTexCoord == 1;
-            mesh.submeshes[i].gbufferShaderProperties = ShaderPool::getGBufferMeshProperties(
-                gbufferHasBaseColorTex, mesh.submeshes[i].hasNormal, mesh.submeshes[i].hasSkinning,
-                mesh.submeshes[i].hasMorphTarget, mesh.submeshes[i].hasMorphNormal, mesh.submeshes[i].hasMorphTangent,
-                (terrain)?true:false, (instmesh)?true:false, gbufferHasMRTex, p_terrainSurface && mesh.submeshes[i].hasNormal,
-                gbufferHasOcclusionTex, gbufferOcclusionUV2);
-            mesh.submeshes[i].gbufferShader = ShaderPool::get(ShaderType::GBUFFER, mesh.submeshes[i].gbufferShaderProperties);
-            if (!mesh.submeshes[i].gbufferShader->isCreated())
-                return false;
+        if (sh.gbuffer){
+            mesh.submeshes[i].gbufferShaderProperties = sh.gbufferProperties;
+            mesh.submeshes[i].customGBufferShaderId = shaderFileId;
+            mesh.submeshes[i].gbufferShader = ShaderPool::get(ShaderType::GBUFFER, mesh.submeshes[i].gbufferShaderProperties, mesh.submeshes[i].customGBufferShaderId);
+            if (!mesh.submeshes[i].gbufferShader->isCreated()){
+                // the color pass reports the failure
+                if (mesh.submeshes[i].customGBufferShaderId != 0 &&
+                    ShaderPool::isShaderBuildFailed(ShaderType::GBUFFER, mesh.submeshes[i].gbufferShaderProperties, mesh.submeshes[i].customGBufferShaderId)){
+                    mesh.submeshes[i].customGBufferShaderId = 0;
+                    mesh.submeshes[i].gbufferShader = ShaderPool::get(ShaderType::GBUFFER, mesh.submeshes[i].gbufferShaderProperties, 0);
+                }
+                if (!mesh.submeshes[i].gbufferShader->isCreated())
+                    return false;
+            }
         }
         if (!mesh.submeshes[i].shader->isCreated()){
-            // A custom shader that failed to compile falls back to the built-in shader so
+            // A shader file that failed to compile falls back to the built-in shader so
             // the object stays visible and the mesh finishes loading (otherwise needReload
-            // stays set and we retry forever). The fork is retried after its source changes
+            // stays set and we retry forever). It is retried after its source changes
             // (invalidateCustomShaders clears the failure and re-flags needReload).
             if (mesh.submeshes[i].customShaderId != 0 &&
                 ShaderPool::isShaderBuildFailed(ShaderType::MESH, mesh.submeshes[i].shaderProperties, mesh.submeshes[i].customShaderId)){
                 Log::error("Custom shader '%s' failed to compile; rendering '%s' with the built-in shader",
-                           meshShaderSrc.c_str(), scene->getEntityName(entity).c_str());
+                           ShaderPool::getCustomShaderName(mesh.submeshes[i].customShaderId).c_str(), scene->getEntityName(entity).c_str());
                 mesh.submeshes[i].customShaderId = 0;
                 mesh.submeshes[i].shader = ShaderPool::get(ShaderType::MESH, mesh.submeshes[i].shaderProperties, 0);
             }
@@ -3297,34 +3773,39 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
         }
         render.setShader(mesh.submeshes[i].shader.get());
         ShaderData& shaderData = mesh.submeshes[i].shader.get()->shaderData;
+        mesh.submeshes[i].slotSceneColor = (shaderData.flags & ShaderFlag_SceneColor) ? shaderData.getTextureIndexByName("u_sceneColorTexture") : std::make_pair(-1, -1);
+        mesh.submeshes[i].slotSceneDepth = (shaderData.flags & ShaderFlag_SceneDepth) ? shaderData.getTextureIndexByName("u_depthTexture") : std::make_pair(-1, -1);
 
         mesh.submeshes[i].slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::PBR_VS_PARAMS);
         mesh.submeshes[i].slotFSParams = shaderData.getUniformBlockIndex(UniformBlockType::PBR_FS_PARAMS);
-        if (p_hasTexture2){
+        if (sh.hasTexture2){
             mesh.submeshes[i].slotFSTexCoordSets = shaderData.getUniformBlockIndex(UniformBlockType::PBR_FS_TEXCOORDSETS);
         }
-        if (p_instanceFade){
+        if (sh.instanceFade){
             mesh.submeshes[i].slotVSFade = shaderData.getUniformBlockIndex(UniformBlockType::PBR_VS_FADE);
         }
+        // the fragment stage keeps them in the material block, having no block to spare
+        mesh.submeshes[i].paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+        mesh.submeshes[i].paramsFS.resolve(shaderData, "u_fs_pbrParams", ShaderStageType::FRAGMENT);
+        mesh.submeshes[i].paramsVS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
+        mesh.submeshes[i].paramsFS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
         if (hasFog){
             mesh.submeshes[i].slotFSFog = shaderData.getUniformBlockIndex(UniformBlockType::FS_FOG);
         }
-        if (p_mirror){
+        if (sh.mirror){
             mesh.submeshes[i].slotFSMirror = shaderData.getUniformBlockIndex(UniformBlockType::FS_MIRROR);
         }
-        if ((hasLights || useIBL) && mesh.receiveLights){
+        if ((hasLights || sh.useIBL) && mesh.receiveLights){
             mesh.submeshes[i].slotFSLighting = shaderData.getUniformBlockIndex(UniformBlockType::FS_LIGHTING);
-            if (p_ibl){
+            if (sh.ibl){
                 mesh.submeshes[i].slotFSReflectionProbe = shaderData.getUniformBlockIndex(UniformBlockType::FS_REFLECTION_PROBE);
             }
-            if (p_receiveShadows){
-                mesh.submeshes[i].slotVSShadows = shaderData.getUniformBlockIndex(UniformBlockType::VS_SHADOWS);
+            if (sh.receiveShadows){
                 mesh.submeshes[i].slotFSShadows = shaderData.getUniformBlockIndex(UniformBlockType::FS_SHADOWS);
-                mesh.submeshes[i].slotFSShadowProjection = shaderData.getUniformBlockIndex(UniformBlockType::FS_SHADOW_PROJECTION);
-                mesh.submeshes[i].slotFSPointShadows = shaderData.getUniformBlockIndex(UniformBlockType::FS_POINT_SHADOWS);
+                shaderData.getUniformBlockMembers("u_fs_shadows", mesh.submeshes[i].sizeFSShadows);
             }
         }
-        if (p_light2d){
+        if (sh.light2d){
             mesh.submeshes[i].slotFSLighting2D = shaderData.getUniformBlockIndex(UniformBlockType::FS_LIGHTING2D);
         }
         if (mesh.submeshes[i].hasTextureRect){
@@ -3338,37 +3819,26 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
         if (mesh.submeshes[i].hasMorphTarget){
             mesh.submeshes[i].slotVSMorphTarget = shaderData.getUniformBlockIndex(UniformBlockType::VS_MORPHTARGET);
         }
-        // custom blocks of a forked shader (none in the built-in)
-        mesh.submeshes[i].customVSParams.resolve(shaderData, "u_vs_customParams");
-        mesh.submeshes[i].customFSParams.resolve(shaderData, "u_fs_customParams");
-        mesh.submeshes[i].customVSParams.writeValues(mesh.shaderUniforms, inheritedUniforms);
-        mesh.submeshes[i].customFSParams.writeValues(mesh.shaderUniforms, inheritedUniforms);
-
         if (!loadPBRTextures(mesh.submeshes[i].material, shaderData, mesh.submeshes[i].render, mesh.receiveLights)){
             return false;
         }
-        loadShadowTextures(shaderData, mesh.submeshes[i].render, mesh.receiveLights, p_receiveShadows);
-        loadShadow2DTexture(shaderData, mesh.submeshes[i].render, p_shadows2d);
+        if (!loadShaderTextures(mesh.submeshes[i].material.shaderTextures, shaderData, mesh.submeshes[i].render)){
+            return false;
+        }
+        loadShadowTextures(shaderData, mesh.submeshes[i].render, mesh.receiveLights, sh.receiveShadows);
+        loadShadow2DTexture(shaderData, mesh.submeshes[i].render, sh.shadows2d);
 
-        if (p_ibl){
-            auto skyArray = scene->getComponentArray<SkyComponent>();
-            TextureRender* irradiance = &emptyCubeBlack;
-            TextureRender* prefiltered = &emptyCubeBlack;
-            if (skyArray->size() > 0){
-                SkyComponent& sky = skyArray->getComponentFromIndex(0);
-                if (sky.irradianceMap && sky.prefilteredMap){
-                    irradiance = sky.irradianceMap.get();
-                    prefiltered = sky.prefilteredMap.get();
-                }
-            }
-            render.addTexture(shaderData.getTextureIndex(TextureShaderType::IRRADIANCEMAP), ShaderStageType::FRAGMENT, irradiance);
-            render.addTexture(shaderData.getTextureIndex(TextureShaderType::PREFILTEREDMAP), ShaderStageType::FRAGMENT, prefiltered);
+        if (sh.ibl){
+            addSkyEnvironment(render, shaderData);
             render.addTexture(shaderData.getTextureIndex(TextureShaderType::REFLECTIONPROBE), ShaderStageType::FRAGMENT, &emptyCubeBlack);
+        }else if (shading.fogSky){
+            // the fog reads the sky's prefiltered map
+            addSkyEnvironment(render, shaderData);
         }
 
         if (terrain){
             mesh.submeshes[i].slotVSTerrain = shaderData.getUniformBlockIndex(UniformBlockType::TERRAIN_VS_PARAMS);
-            if (p_terrainSurface){
+            if (sh.terrainSurface){
                 mesh.submeshes[i].slotFSTerrainLayers = shaderData.getUniformBlockIndex(UniformBlockType::FS_TERRAIN_LAYERS);
             }
 
@@ -3451,7 +3921,7 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
         }
 
         //----------Start depth shader---------------
-        if (needDepthPass){
+        if (sh.depthPass){
             ObjectRender& depthRender = mesh.submeshes[i].depthRender;
 
             depthRender.beginLoad(mesh.submeshes[i].primitiveType);
@@ -3461,12 +3931,14 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
 
             mesh.submeshes[i].slotVSDepthParams = depthShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_VS_PARAMS);
             depthShaderData.getUniformBlockMembers("u_vs_depthParams", mesh.submeshes[i].sizeVSDepthParams);
-            if (p_depthAlphaMask){
+            if (sh.depthAlphaMask){
                 mesh.submeshes[i].slotFSDepthMaterial = depthShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_FS_MATERIAL);
+                depthShaderData.getUniformBlockMembers("u_fs_depthMaterial", mesh.submeshes[i].sizeFSDepthMaterial);
             }
-            if (p_instanceFade){
+            if (sh.instanceFade){
                 mesh.submeshes[i].slotVSDepthFade = depthShaderData.getUniformBlockIndex(UniformBlockType::PBR_VS_FADE);
             }
+            mesh.submeshes[i].slotVSDepthSprite = depthShaderData.getUniformBlockIndex(UniformBlockType::SPRITE_VS_PARAMS);
 
             if (mesh.submeshes[i].hasSkinning){
                 mesh.submeshes[i].slotVSDepthSkinning = depthShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_VS_SKINNING);
@@ -3477,10 +3949,13 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
                 mesh.submeshes[i].slotVSDepthMorphTarget = depthShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_VS_MORPHTARGET);
             }
 
-            if (p_depthTexture){
+            if (sh.depthTexture){
                 if (!loadDepthTexture(mesh.submeshes[i].material, depthShaderData, depthRender)){
                     return false;
                 }
+            }
+            if (!loadShaderTextures(mesh.submeshes[i].material.shaderTextures, depthShaderData, depthRender)){
+                return false;
             }
 
             if (terrain){
@@ -3505,7 +3980,9 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
                         depthRender.setIndex(buf.second->getRender(), indexattr.getDataType(), indexattr.getOffset());
                     }else{
                         for (auto const &attr : buf.second->getAttributes()){
-                            if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1){
+                            // optional attributes only for shaders that read them
+                            if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1 || attr.first == AttributeType::NORMAL ||
+                                    attr.first == AttributeType::TEXCOORD2 || attr.first == AttributeType::TANGENT || attr.first == AttributeType::COLOR){
                                 depthRender.addAttribute(depthShaderData.getAttrIndex(attr.first), buf.second->getRender(), attr.second.getElements(), attr.second.getDataType(), buf.second->getStride(), attr.second.getOffset(), attr.second.getNormalized(), attr.second.getPerInstance());
                             }
                             if (mesh.submeshes[i].hasSkinning){
@@ -3533,7 +4010,8 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
                 if (bufferNameToRender.count(attr.second.getBufferName())){
                     if (attr.first == AttributeType::INDEX){
                         depthRender.setIndex(bufferNameToRender[attr.second.getBufferName()], attr.second.getDataType(), attr.second.getOffset());
-                    }else if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1){
+                    }else if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1 || attr.first == AttributeType::NORMAL ||
+                            attr.first == AttributeType::TEXCOORD2 || attr.first == AttributeType::TANGENT || attr.first == AttributeType::COLOR){
                         depthRender.addAttribute(depthShaderData.getAttrIndex(attr.first), bufferNameToRender[attr.second.getBufferName()], attr.second.getElements(), attr.second.getDataType(), bufferStride[attr.second.getBufferName()], attr.second.getOffset(), attr.second.getNormalized(), attr.second.getPerInstance());
                     }
                     if (mesh.submeshes[i].hasSkinning){
@@ -3588,7 +4066,13 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
             ShaderData& gbufferShaderData = mesh.submeshes[i].gbufferShader.get()->shaderData;
 
             mesh.submeshes[i].slotVSGBufferParams = gbufferShaderData.getUniformBlockIndex(UniformBlockType::GBUFFER_VS_PARAMS);
+            gbufferShaderData.getUniformBlockMembers("u_vs_gbufferParams", mesh.submeshes[i].sizeVSGBufferParams);
             mesh.submeshes[i].slotFSGBufferMaterial = gbufferShaderData.getUniformBlockIndex(UniformBlockType::GBUFFER_FS_MATERIAL);
+            mesh.submeshes[i].slotVSGBufferSprite = gbufferShaderData.getUniformBlockIndex(UniformBlockType::SPRITE_VS_PARAMS);
+            mesh.submeshes[i].gbufferParamsVS.resolve(gbufferShaderData, "u_vs_params", ShaderStageType::VERTEX);
+            mesh.submeshes[i].gbufferParamsFS.resolve(gbufferShaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+            mesh.submeshes[i].gbufferParamsVS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
+            mesh.submeshes[i].gbufferParamsFS.writeObject(mesh.submeshes[i].material.shaderUniforms, inheritedUniforms);
 
             if (mesh.submeshes[i].hasSkinning){
                 mesh.submeshes[i].slotVSGBufferSkinning = gbufferShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_VS_SKINNING);
@@ -3602,13 +4086,16 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
             if (!loadGBufferTextures(mesh.submeshes[i].material, gbufferShaderData, gbufferRender)){
                 return false;
             }
+            if (!loadShaderTextures(mesh.submeshes[i].material.shaderTextures, gbufferShaderData, gbufferRender)){
+                return false;
+            }
 
             if (terrain){
                 mesh.submeshes[i].slotVSGBufferTerrain = gbufferShaderData.getUniformBlockIndex(UniformBlockType::DEPTH_TERRAIN_VS_PARAMS);
 
                 // The painted G-buffer variant samples the layers too, so it binds the
                 // same blend maps and detail array the color pass does
-                if (p_terrainSurface && mesh.submeshes[i].hasNormal){
+                if (sh.terrainSurface && mesh.submeshes[i].hasNormal){
                     mesh.submeshes[i].slotFSGBufferTerrainLayers = gbufferShaderData.getUniformBlockIndex(UniformBlockType::FS_TERRAIN_LAYERS);
                     if (!loadTerrainTextures(entity, *terrain, gbufferRender, gbufferShaderData)){
                         return false;
@@ -3632,7 +4119,7 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
                     }else{
                         for (auto const &attr : buf.second->getAttributes()){
                             if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1 || attr.first == AttributeType::NORMAL ||
-                                    attr.first == AttributeType::TEXCOORD2){
+                                    attr.first == AttributeType::TEXCOORD2 || attr.first == AttributeType::TANGENT || attr.first == AttributeType::COLOR){
                                 gbufferRender.addAttribute(gbufferShaderData.getAttrIndex(attr.first), buf.second->getRender(), attr.second.getElements(), attr.second.getDataType(), buf.second->getStride(), attr.second.getOffset(), attr.second.getNormalized(), attr.second.getPerInstance());
                             }
                             if (mesh.submeshes[i].hasSkinning){
@@ -3661,7 +4148,7 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
                     if (attr.first == AttributeType::INDEX){
                         gbufferRender.setIndex(bufferNameToRender[attr.second.getBufferName()], attr.second.getDataType(), attr.second.getOffset());
                     }else if (attr.first == AttributeType::POSITION || attr.first == AttributeType::TEXCOORD1 || attr.first == AttributeType::NORMAL ||
-                            attr.first == AttributeType::TEXCOORD2){
+                            attr.first == AttributeType::TEXCOORD2 || attr.first == AttributeType::TANGENT || attr.first == AttributeType::COLOR){
                         gbufferRender.addAttribute(gbufferShaderData.getAttrIndex(attr.first), bufferNameToRender[attr.second.getBufferName()], attr.second.getElements(), attr.second.getDataType(), bufferStride[attr.second.getBufferName()], attr.second.getOffset(), attr.second.getNormalized(), attr.second.getPerInstance());
                     }
                     if (mesh.submeshes[i].hasSkinning){
@@ -3700,14 +4187,24 @@ bool RenderSystem::loadMesh(Entity entity, MeshComponent& mesh, uint16_t pipelin
     }
 
     mesh.needReload = false;
+    updateShaderValuesKey(mesh);
     mesh.needUpdateShaderUniforms = false;
     mesh.needUpdateAABB = true;
     mesh.loadCalled = true;
 
+    mesh.readsSceneColor = false;
+    mesh.readsSceneDepth = false;
+    for (int i = 0; i < mesh.numSubmeshes; i++){
+        mesh.readsSceneColor = mesh.readsSceneColor || mesh.submeshes[i].slotSceneColor.first != -1;
+        mesh.readsSceneDepth = mesh.readsSceneDepth || mesh.submeshes[i].slotSceneDepth.first != -1;
+    }
+    if (mesh.readsSceneColor) sceneColorReaders.insert(entity); else sceneColorReaders.erase(entity);
+    if (mesh.readsSceneDepth) sceneDepthReaders.insert(entity); else sceneDepthReaders.erase(entity);
+
     // A reload recreates the terrain's per-view CDLOD node buffers empty; force a
     // re-selection next frame (the main-camera cut at view 0 is otherwise only
     // re-run on camera/transform movement), so the terrain doesn't vanish until
-    // the camera moves after a settings change such as toggling SSAO.
+    // the camera moves after a settings change such as toggling GTAO.
     if (terrain){
         if (Transform* terrainTransform = scene->findComponent<Transform>(entity)){
             terrainTransform->needUpdate = true;
@@ -3947,7 +4444,7 @@ void RenderSystem::updateMeshLodErrors(MeshComponent& mesh){
 void RenderSystem::updateMainLodView(CameraComponent& camera, Transform& cameraTransform){
     float viewHeight = Engine::getViewRect().getHeight();
     if (isFixedResolutionActive())
-        viewHeight = (float)scene->getFixedResolutionHeight();
+        viewHeight = (float)fixedResHeight;
     viewHeight = std::max(viewHeight, 1.0f);
 
     LodView view;
@@ -4091,7 +4588,7 @@ void RenderSystem::buildInstanceView(int viewIndex, InstancedMeshComponent& inst
         const Vector3 center = transform.modelMatrix * bounds.center;
         const float radius = bounds.radius * entityScale;
         if (instmesh.cullInstances){
-            if (!isInsideCamera(cameraFar, frustumPlanes, center, radius))
+            if (!isInsideCamera(cameraFar, frustumPlanes, center, radius + instmesh.viewSettings.offsetReach))
                 continue;
             if (limitDistance && (center - eye).length() - radius > instmesh.cullDistance)
                 continue;
@@ -4275,18 +4772,17 @@ void RenderSystem::updateTerrainNodesBuffer(TerrainComponent& terrain, int viewI
     terrain.views[viewIndex].needUpdateNodesBuffer = false;
 }
 
-// Quads drawn unlit with vertex colors, optionally with Uv1, Txr, Fog, Ams and Aop: nothing else
-// in them is per object. For bigger meshes a draw with shared buffers costs less than moving the vertices
+// unlit quads with vertex colors, nothing else per object
 bool RenderSystem::canBatchSprite(const MeshComponent& mesh) const{
     constexpr uint32_t required = (1u << 0) | (1u << 10);
-    constexpr uint32_t allowed = required | (1u << 1) | (1u << 11) | (1u << 12) | (1u << 24) | (1u << 25);
+    constexpr uint32_t allowed = required | (1u << 1) | (1u << 5) | (1u << 11) | (1u << 12) | (1u << 24) | (1u << 25) | (1u << 29) | (1u << 30);
 
     // shader properties first, they rule out lit meshes
     const Submesh& submesh = mesh.submeshes[0];
     return (submesh.shaderProperties & required) == required && !(submesh.shaderProperties & ~allowed) &&
         mesh.loaded && !mesh.needReload && mesh.numSubmeshes == 1 && mesh.numExternalBuffers == 0 &&
         mesh.buffer.getCount() <= 4 && mesh.buffer.getData() && mesh.indices.getData() &&
-        !submesh.needUpdateTexture && !submesh.lodData;
+        !submesh.needUpdateTexture && !submesh.lodData && batchesShader(submesh) && !samplesTarget(currentTarget, submesh);
 }
 
 // false when the mesh needs its own draw; culled sprites count as batched
@@ -4299,11 +4795,15 @@ bool RenderSystem::batchSprite(Entity entity, MeshComponent& mesh, Transform& tr
     if ((transform.billboard && transform.fakeBillboard) || !hasAffineModel(transform))
         return false;
 
+    // batched sprites skip drawMesh, so update values here
+    writeParameters(mesh, scene);
+
     // an equal pipeline means the same shader, layout and blending
     const bool alphaMask = submesh.shaderProperties & (1u << 24);
-    auto sharesState = [&](const Submesh& other){
-        return other.render.sharesState(submesh.render, spriteBatch.pipType) &&
-            (!alphaMask || other.material.alphaCutoff == submesh.material.alphaCutoff);
+    auto sharesState = [&](const MeshComponent& other){
+        const Submesh& otherSubmesh = other.submeshes[0];
+        return otherSubmesh.render.sharesState(submesh.render, spriteBatch.pipType) &&
+            (!alphaMask || otherSubmesh.material.alphaCutoff == submesh.material.alphaCutoff) && sharesShaderValues(other, mesh);
     };
 
     if (!spriteBatch.items.empty()){
@@ -4313,7 +4813,7 @@ bool RenderSystem::batchSprite(Entity entity, MeshComponent& mesh, Transform& tr
 
         MeshComponent& first = *spriteBatch.items[0].mesh;
         const size_t batchVertices = (spriteBatch.items.size() == 1) ? first.buffer.getCount() : spriteBatch.vertices.size() / spriteBatch.layout.stride;
-        if (!sharesState(first.submeshes[0]) || batchVertices + mesh.buffer.getCount() > std::numeric_limits<uint16_t>::max()){
+        if (!sharesState(first) || batchVertices + mesh.buffer.getCount() > std::numeric_limits<uint16_t>::max()){
             flushSpriteItems();
         }
     }
@@ -4321,8 +4821,8 @@ bool RenderSystem::batchSprite(Entity entity, MeshComponent& mesh, Transform& tr
     // a sprite unlike the one drawn before it is drawn right away, so a batch starts on
     // the second sprite of a run and changing textures never wait for one
     if (spriteBatch.items.empty()){
-        Submesh* previous = spriteBatch.previous;
-        spriteBatch.previous = &submesh;
+        MeshComponent* previous = spriteBatch.previous;
+        spriteBatch.previous = &mesh;
         if (!previous || !sharesState(*previous))
             return false;
         if (cullsBatch(mesh, nullptr) && !isInsideCamera(camera, mesh.worldAABB))
@@ -4345,8 +4845,7 @@ bool RenderSystem::batchSprite(Entity entity, MeshComponent& mesh, Transform& tr
 // checks what an equal pipeline does not tell, and finds the attributes the batch rewrites
 bool RenderSystem::getSpriteLayout(MeshComponent& mesh, SpriteLayout& layout) const{
     const Submesh& submesh = mesh.submeshes[0];
-    if (submesh.customShaderId != 0 || !mesh.customShader.empty() || !scene->getDefaultMeshShader().empty() ||
-            submesh.primitiveType != PrimitiveType::TRIANGLES || !submesh.attributes.empty() || submesh.vertexCount == 0 ||
+    if (submesh.primitiveType != PrimitiveType::TRIANGLES || !submesh.attributes.empty() || submesh.vertexCount == 0 ||
             submesh.material.baseColorTexture.isFramebuffer())
         return false;
 
@@ -4422,10 +4921,11 @@ void RenderSystem::appendSpriteGeometry(const SpriteBatchItem& item){
     }
 }
 
-// what a batch draws with: the color factor is already in the vertices
-void RenderSystem::applySpriteBatchUniforms(ObjectRender& render, Submesh& submesh){
+// color and world space are already in the vertices
+void RenderSystem::applySpriteBatchUniforms(ObjectRender& render, MeshComponent& mesh){
+    Submesh& submesh = mesh.submeshes[0];
     if (hasFog){
-        render.applyUniformBlock(submesh.slotFSFog, sizeof(float) * 8, &fs_fog);
+        render.applyUniformBlock(submesh.slotFSFog, sizeof(fs_fog_t), &fs_fog);
     }
 
     if (submesh.hasTextureRect){
@@ -4437,7 +4937,12 @@ void RenderSystem::applySpriteBatchUniforms(ObjectRender& render, Submesh& subme
     std::memcpy(materialParams, &submesh.material, sizeof(materialParams));
     std::fill(materialParams, materialParams + 4, 1.0f);
     const bool alphaMask = submesh.shaderProperties & (1u << 24);
-    render.applyUniformBlock(submesh.slotFSParams, sizeof(float) * (alphaMask ? 8 : 4), materialParams);
+    applyMaterialParameters(render, submesh, materialParams, sizeof(float) * (alphaMask ? 8 : 4), effectView, passResolution);
+    ShaderParameterBlock& paramsVS = submesh.paramsVS;
+    if (paramsVS.slot != -1){
+        paramsVS.writeVertexContext(effectView, Matrix4(), mesh.vertexOffsetMax);
+        applyParameters(render, paramsVS, effectView, passResolution);
+    }
 
     Matrix4 matrices[3];
     matrices[2] = spriteBatch.camera->viewProjectionMatrix;
@@ -4461,12 +4966,13 @@ bool RenderSystem::drawSpriteBatch(){
         return false;
 
     MeshComponent& mesh = *spriteBatch.items[0].mesh;
-    Submesh& submesh = mesh.submeshes[0];
-    ObjectRender& render = submesh.render;
+    ObjectRender& render = mesh.submeshes[0].render;
     if (!render.beginDraw(spriteBatch.pipType))
         return false;
 
-    applySpriteBatchUniforms(render, submesh);
+    writeParameters(mesh, scene);
+    applySpriteBatchUniforms(render, mesh);
+    addFogSky(render, mesh.submeshes[0]);
 
     render.replaceVertexBuffer(mesh.buffer.getRender(), &spriteBatch.vertexBuffer, vertexOffset);
     render.setIndexBuffer(&spriteBatch.indexBuffer, indexOffset);
@@ -4527,7 +5033,8 @@ void RenderSystem::settleSprite(Entity entity, Signature signature, MeshComponen
         if (wait != settleWaits.end() && spriteUpdates < wait->second.until)
             return;
     }
-    if (!canBatchSprite(mesh))
+    // shader file sprites batch without settling
+    if (mesh.submeshes[0].customShaderId != 0 || !canBatchSprite(mesh))
         return;
 
     const Submesh& submesh = mesh.submeshes[0];
@@ -4775,8 +5282,7 @@ void RenderSystem::flushSpriteSegment(){
         uint32_t previousCutoff = 0;
         for (const SpriteRun& run : spriteSegment.runs){
             MeshComponent& mesh = scene->getComponent<MeshComponent>(run.entity);
-            Submesh& submesh = mesh.submeshes[0];
-            ObjectRender& render = submesh.render;
+            ObjectRender& render = mesh.submeshes[0].render;
             const uint32_t cutoff = spriteStates[run.state].key[0];
 
             // uniforms stay applied while the pipeline does
@@ -4784,10 +5290,12 @@ void RenderSystem::flushSpriteSegment(){
                 previous = nullptr;
                 if (!render.beginDraw(spriteBatch.pipType))
                     continue;
-                applySpriteBatchUniforms(render, submesh);
+                applySpriteBatchUniforms(render, mesh);
             }
             previous = &render;
             previousCutoff = cutoff;
+            // textures are each sprite's own, whatever pipeline it shares
+            addFogSky(render, mesh.submeshes[0]);
 
             render.replaceVertexBuffer(mesh.buffer.getRender(), &spriteBatch.vertexBuffer, vertexOffset + run.vertexStart);
             render.setIndexBuffer(&spriteBatch.indexBuffer, indexOffset + run.indexStart * sizeof(uint16_t));
@@ -4847,7 +5355,7 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
         unsigned int instanceCount = draw.instanceCount;
 
         updateMeshBuffers(mesh);
-        writeCustomUniforms(mesh, scene);
+        writeParameters(mesh, scene);
 
         if (terrain){
             updateTerrainNodesBuffer(*terrain, terrainView);
@@ -4876,15 +5384,30 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
 
             bool needUpdateFramebuffer = checkPBRFrabebufferUpdate(mesh.submeshes[i].material);
 
+            // a new material may bring another shader file
+            const std::string& ownShader = mesh.submeshes[i].material.shader;
+            if (mesh.submeshes[i].needUpdateTexture && !terrain && mesh.submeshes[i].shaderFileId !=
+                    ShaderPool::registerCustomShader(ownShader.empty() ? scene->getDefaultCustomShader(ShaderType::MESH) : ownShader)){
+                mesh.needReload = true;
+                return false;
+            }
+
             if (mesh.submeshes[i].needUpdateTexture || needUpdateFramebuffer){
                 ShaderData& shaderData = mesh.submeshes[i].shader.get()->shaderData;
-                if (loadPBRTextures(mesh.submeshes[i].material, shaderData, mesh.submeshes[i].render, mesh.receiveLights)){
+                if (loadPBRTextures(mesh.submeshes[i].material, shaderData, mesh.submeshes[i].render, mesh.receiveLights) &&
+                        loadShaderTextures(mesh.submeshes[i].material.shaderTextures, shaderData, mesh.submeshes[i].render)){
+                    // and other parameter values
+                    if (mesh.submeshes[i].needUpdateTexture)
+                        mesh.needUpdateShaderUniforms = true;
                     mesh.submeshes[i].needUpdateTexture = false;
                 }
             }
 
             // the new texture is still loading and the old one may be released already
             if (mesh.submeshes[i].needUpdateTexture)
+                continue;
+
+            if (samplesTarget(currentTarget, mesh.submeshes[i]))
                 continue;
 
             if (!render.beginDraw(pipType)){
@@ -4900,6 +5423,7 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
                 Vector3 probeSamplePosition = meshProbeSamplePosition(mesh, transform);
                 selectReflectionProbe(probeSamplePosition, fs_reflection_probe, probeTexture);
                 ShaderData& probeShaderData = mesh.submeshes[i].shader.get()->shaderData;
+                addSkyEnvironment(render, probeShaderData);
                 render.addTexture(probeShaderData.getTextureIndex(TextureShaderType::REFLECTIONPROBE), ShaderStageType::FRAGMENT, probeTexture);
                 if (mesh.submeshes[i].slotFSReflectionProbe != -1){
                     render.applyUniformBlock(mesh.submeshes[i].slotFSReflectionProbe, sizeof(fs_reflection_probe_t), &fs_reflection_probe);
@@ -4907,7 +5431,9 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
             }
 
             if (hasFog){
-                render.applyUniformBlock(mesh.submeshes[i].slotFSFog, sizeof(float) * 8, &fs_fog);
+                if (!mesh.submeshes[i].hasIBL)
+                    addFogSky(render, mesh.submeshes[i]);
+                render.applyUniformBlock(mesh.submeshes[i].slotFSFog, sizeof(fs_fog_t), &fs_fog);
             }
 
             if (mesh.submeshes[i].slotFSMirror != -1){
@@ -4915,27 +5441,30 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
             }
 
             // a submesh is lit (uses the lighting block + full PBR params) unless it
-            // was compiled as MATERIAL_UNLIT (property bit 0)
-            bool submeshLit = !(mesh.submeshes[i].shaderProperties & (1u << 0));
+            // was compiled as MATERIAL_UNLIT (property bit 0, or an unlit shader file)
+            bool submeshLit = !(mesh.submeshes[i].shaderProperties & (1u << 0)) &&
+                !(mesh.submeshes[i].shader->shaderData.flags & ShaderFlag_Unlit);
 
             if (submeshLit){
                 ShaderData& lightingShaderData = mesh.submeshes[i].shader.get()->shaderData;
                 loadSpotMaskTexture(lightingShaderData, render);
                 render.applyUniformBlock(mesh.submeshes[i].slotFSLighting, sizeof(fs_lighting_t), &fs_lighting);
                 if (hasShadows && (mesh.submeshes[i].shaderProperties & (1u << 4))){
-                    render.applyUniformBlock(mesh.submeshes[i].slotVSShadows, sizeof(shadow_projection_t), &shadowProjection);
-                    render.applyUniformBlock(mesh.submeshes[i].slotFSShadowProjection, sizeof(shadow_projection_t), &shadowProjection);
-                    render.applyUniformBlock(mesh.submeshes[i].slotFSShadows, sizeof(fs_shadows_t), &fs_shadows);
-                    render.applyUniformBlock(mesh.submeshes[i].slotFSPointShadows, sizeof(fs_point_shadows_t), &fs_point_shadows);
+                    render.applyUniformBlock(mesh.submeshes[i].slotFSShadows, mesh.submeshes[i].sizeFSShadows, &fs_shadows);
                 }
-                // USE_SSAO (property bit 21): bind the screen-space AO texture for
+                // USE_GTAO (property bit 21): bind the screen-space AO texture for
                 // this view (blurred AO for the main camera, empty white otherwise)
                 if (mesh.submeshes[i].shaderProperties & (1u << 21)){
-                    ShaderData& ssaoShaderData = mesh.submeshes[i].shader.get()->shaderData;
-                    render.addTexture(ssaoShaderData.getTextureIndex(TextureShaderType::SSAOTEXTURE), ShaderStageType::FRAGMENT,
-                                      currentSSAOTexture ? currentSSAOTexture : &emptyWhite);
+                    ShaderData& gtaoShaderData = mesh.submeshes[i].shader.get()->shaderData;
+                    render.addTexture(gtaoShaderData.getTextureIndex(TextureShaderType::GTAOTEXTURE), ShaderStageType::FRAGMENT,
+                                      currentGTAOTexture ? currentGTAOTexture : &emptyWhite);
                 }
             }
+            // the scene behind it, neutral where this camera has none
+            if (mesh.submeshes[i].slotSceneColor.first != -1)
+                render.addTexture(mesh.submeshes[i].slotSceneColor, ShaderStageType::FRAGMENT, currentSceneCopy ? currentSceneCopy : &emptyBlack);
+            if (mesh.submeshes[i].slotSceneDepth.first != -1)
+                render.addTexture(mesh.submeshes[i].slotSceneDepth, ShaderStageType::FRAGMENT, currentSceneDepthTexture ? currentSceneDepthTexture : &emptyWhite);
 
             // USE_LIGHT2D (property bit 22): dedicated 2D light path; composes with
             // both unlit (sprites) and lit submeshes, so it is applied independently
@@ -4959,19 +5488,16 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
                 }
             }
 
-            if (submeshLit){
-                render.applyUniformBlock(mesh.submeshes[i].slotFSParams, sizeof(float) * 12, &mesh.submeshes[i].material);
-            }else if (mesh.submeshes[i].shaderProperties & (1u << 24)){
-                // Unlit alpha-mask variants include the metallic/roughness padding
-                // and alphaCutoff from the shared CPU material prefix.
-                render.applyUniformBlock(mesh.submeshes[i].slotFSParams, sizeof(float) * 8, &mesh.submeshes[i].material);
-            }else{
-                render.applyUniformBlock(mesh.submeshes[i].slotFSParams, sizeof(float) * 4, &mesh.submeshes[i].material);
-            }
+            // Unlit alpha-mask variants include the metallic/roughness padding
+            // and alphaCutoff from the shared CPU material prefix.
+            const unsigned int paramsSize = sizeof(float) * (submeshLit ? 12 : ((mesh.submeshes[i].shaderProperties & (1u << 24)) ? 8 : 4));
+            applyMaterialParameters(render, mesh.submeshes[i], &mesh.submeshes[i].material, paramsSize, effectView, passResolution);
 
             if (mesh.submeshes[i].slotVSFade != -1 && instmesh){
                 applyInstanceFadeUniform(render, mesh.submeshes[i].slotVSFade, *instmesh);
             }
+
+            applyVertexParameters(render, mesh.submeshes[i].paramsVS, mesh, transform, effectView, passResolution);
 
             if (mesh.submeshes[i].slotFSTexCoordSets != -1){
                 // per-texture UV set selector (0 = a_texcoord1, 1 = a_texcoord2):
@@ -4994,9 +5520,6 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
             //model, normal and mvp matrix
             render.applyUniformBlock(mesh.submeshes[i].slotVSParams, sizeof(float) * 48, &transform.modelMatrix);
 
-            applyCustomUniforms(render, mesh.submeshes[i].customVSParams, frameTime, passResolution);
-            applyCustomUniforms(render, mesh.submeshes[i].customFSParams, frameTime, passResolution);
-
             if (tilemap && !tilemapDrawRanges.empty()){
                 if (instmesh){
                     bindInstances(render, *instmesh, instanceView, draw.instanceFirst);
@@ -5013,9 +5536,9 @@ bool RenderSystem::drawMesh(Entity entity, MeshComponent& mesh, Transform& trans
     return true;
 }
 
-bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, const float cameraFar, const Plane frustumPlanes[6], vs_depth_t vsDepthParams, InstancedMeshComponent* instmesh, TerrainComponent* terrain, TilemapComponent* tilemap, bool forSSAO, PipelineType pipelineType, int instanceView, const LodView* lodView){
-    // shadow passes only draw casters; the SSAO depth pre-pass draws every opaque mesh
-    if (mesh.loaded && !mesh.needReload && (mesh.castShadows || forSSAO)){
+bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, const float cameraFar, const Plane frustumPlanes[6], vs_depth_t vsDepthParams, InstancedMeshComponent* instmesh, TerrainComponent* terrain, TilemapComponent* tilemap, bool forDepthPrePass, PipelineType pipelineType, int instanceView, const LodView* lodView){
+    // shadow passes only draw casters; the depth pre-pass draws every opaque mesh
+    if (mesh.loaded && !mesh.needReload && (mesh.castShadows || forDepthPrePass)){
 
         if (terrain && terrain->needUpdateTexture){
             return false;
@@ -5032,7 +5555,7 @@ bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, cons
         unsigned int instanceCount = draw.instanceCount;
 
         updateMeshBuffers(mesh);
-        writeCustomUniforms(mesh, scene);
+        writeParameters(mesh, scene);
 
         // the depth pass renders the main camera's selection (view 0)
         if (terrain){
@@ -5050,17 +5573,21 @@ bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, cons
 
             ObjectRender& depthRender = mesh.submeshes[i].depthRender;
 
-            if (mesh.submeshes[i].needUpdateDepthTexture &&
-                (mesh.submeshes[i].depthShaderProperties & (1u << 0))){
+            if (mesh.submeshes[i].needUpdateDepthTexture){
                 ShaderData& depthShaderData = mesh.submeshes[i].depthShader.get()->shaderData;
-                if (loadDepthTexture(mesh.submeshes[i].material, depthShaderData, mesh.submeshes[i].depthRender)){
+                const bool depthTexture = mesh.submeshes[i].depthShaderProperties & (1u << 0);
+                if ((!depthTexture || loadDepthTexture(mesh.submeshes[i].material, depthShaderData, mesh.submeshes[i].depthRender)) &&
+                        loadShaderTextures(mesh.submeshes[i].material.shaderTextures, depthShaderData, mesh.submeshes[i].depthRender)){
                     mesh.submeshes[i].needUpdateDepthTexture = false;
                 }
-            }else if (mesh.submeshes[i].needUpdateDepthTexture){
-                mesh.submeshes[i].needUpdateDepthTexture = false;
             }
 
             if (mesh.submeshes[i].needUpdateDepthTexture)
+                continue;
+
+            // the prepass draws into the color target, and only what the color pass draws
+            if ((pipelineType == PIP_ZPREPASS || pipelineType == PIP_ZPREPASS_RTT) &&
+                    (samplesTarget(currentTarget, mesh.submeshes[i]) || samplesTarget(currentTarget, mesh.submeshes[i], true)))
                 continue;
 
             if (!depthRender.beginDraw(pipelineType)){
@@ -5076,17 +5603,35 @@ bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, cons
             //model, mvp matrix
             depthRender.applyUniformBlock(mesh.submeshes[i].slotVSDepthParams, std::min((unsigned int)sizeof(vs_depth_t), mesh.submeshes[i].sizeVSDepthParams), &vsDepthParams);
 
-            applyCustomUniforms(depthRender, mesh.submeshes[i].customVSDepthParams, frameTime, passResolution);
-            applyCustomUniforms(depthRender, mesh.submeshes[i].customFSDepthParams, frameTime, passResolution);
-
             if (mesh.submeshes[i].slotVSDepthFade != -1 && instmesh){
                 applyInstanceFadeUniform(depthRender, mesh.submeshes[i].slotVSDepthFade, *instmesh);
+            }
+            depthRender.applyUniformBlock(mesh.submeshes[i].slotVSDepthSprite, sizeof(float) * 4, &mesh.submeshes[i].textureRect);
+
+            if (mesh.submeshes[i].depthParamsVS.slot != -1 || mesh.submeshes[i].depthParamsFS.slot != -1){
+                ShaderEffectView passView = effectView;
+                passView.pass = forDepthPrePass ? ShaderPass::DEPTH : ShaderPass::SHADOW;
+                // depth offsets move what the camera sees, not the shadows
+                if (!forDepthPrePass)
+                    passView.depthProjection = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+                // only the prepass draws with the color pass's matrix
+                if (pipelineType != PIP_ZPREPASS && pipelineType != PIP_ZPREPASS_RTT)
+                    passView.flipY = false;
+
+                applyVertexParameters(depthRender, mesh.submeshes[i].depthParamsVS, mesh, transform, passView, passResolution);
+                // shadow maps keep the whole silhouette unless the shader asks
+                const bool coverageShadows = mesh.submeshes[i].depthShader->shaderData.flags & ShaderFlag_CoverageShadows;
+                applyFragmentParameters(depthRender, mesh.submeshes[i].depthParamsFS, passView, passResolution, forDepthPrePass || coverageShadows);
             }
 
             if (mesh.submeshes[i].slotFSDepthMaterial != -1){
                 const Material& material = mesh.submeshes[i].material;
-                Vector4 alphaParams(material.baseColorFactor.w, material.alphaCutoff, 0.0f, 0.0f);
-                depthRender.applyUniformBlock(mesh.submeshes[i].slotFSDepthMaterial, sizeof(Vector4), &alphaParams);
+                // factors for a surface hook, none when unlit
+                const bool unlit = drawsUnlit(mesh.submeshes[i]);
+                Vector4 depthMaterial[4] = {Vector4(material.baseColorFactor.w, material.alphaCutoff, 0.0f, 0.0f), material.baseColorFactor,
+                    unlit ? Vector4(0.0f, 1.0f, 1.0f, 0.0f) : Vector4(material.metallicFactor, material.roughnessFactor, 0.0f, 0.0f),
+                    unlit ? Vector4(0.0f, 0.0f, 0.0f, 0.0f) : Vector4(material.emissiveFactor.x, material.emissiveFactor.y, material.emissiveFactor.z, 0.0f)};
+                depthRender.applyUniformBlock(mesh.submeshes[i].slotFSDepthMaterial, std::min((unsigned int)sizeof(depthMaterial), mesh.submeshes[i].sizeFSDepthMaterial), depthMaterial);
             }
 
             if (mesh.submeshes[i].hasSkinning){
@@ -5122,223 +5667,207 @@ bool RenderSystem::drawMeshDepth(MeshComponent& mesh, Transform& transform, cons
     return true;
 }
 
-void RenderSystem::loadSSAO(){
-    if (ssaoLoaded)
+void RenderSystem::loadGTAO(){
+    if (gtaoLoaded)
         return;
 
-    // the SSAO fullscreen shaders may still be building (async in the editor)
-    ssaoShader = ShaderPool::get(ShaderType::SSAO, 0);
-    ssaoBlurShader = ShaderPool::get(ShaderType::SSAO_BLUR, 0);
-    if (!ssaoShader || !ssaoShader->isCreated() || !ssaoBlurShader || !ssaoBlurShader->isCreated())
+    // the GTAO fullscreen shaders may still be building (async in the editor)
+    gtaoShader = ShaderPool::get(ShaderType::GTAO, 0);
+    gtaoBlurShader = ShaderPool::get(ShaderType::GTAO_BLUR, 0);
+    if (!gtaoShader || !gtaoShader->isCreated() || !gtaoBlurShader || !gtaoBlurShader->isCreated())
         return;
 
-    // hemisphere sample kernel, weighted toward the origin (more near-field samples).
-    // It is constant, so write it straight into the uniform block once here.
-    std::mt19937 rng(1337);
-    std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
-    std::uniform_real_distribution<float> distm11(-1.0f, 1.0f);
-
-    for (int i = 0; i < SSAO_KERNEL_SIZE; i++){
-        Vector3 sample(distm11(rng), distm11(rng), dist01(rng)); // +Z hemisphere
-        sample.normalize();
-        sample *= dist01(rng);
-        float scale = (float)i / (float)SSAO_KERNEL_SIZE;
-        scale = 0.1f + (scale * scale) * (1.0f - 0.1f); // lerp(0.1, 1.0, scale^2)
-        sample *= scale;
-        fs_ssao.kernel[i] = Vector4(sample.x, sample.y, sample.z, 0.0f);
-    }
-
-    // 4x4 rotation-noise texture: random vectors in the tangent XY plane (z=0).
-    // Pixel layout matches the empty textures: 0xAABBGGRR in memory.
-    const int noiseDim = 4;
-    uint32_t noisePixels[noiseDim * noiseDim];
-    for (int i = 0; i < noiseDim * noiseDim; i++){
-        uint8_t r = (uint8_t)((distm11(rng) * 0.5f + 0.5f) * 255.0f);
-        uint8_t g = (uint8_t)((distm11(rng) * 0.5f + 0.5f) * 255.0f);
-        noisePixels[i] = (0xFFu << 24) | (0x80u << 16) | ((uint32_t)g << 8) | (uint32_t)r;
-    }
-
-    void* ndata[6]; size_t nsize[6];
-    ndata[0] = (void*)noisePixels; nsize[0] = noiseDim * noiseDim * 4;
-    ssaoNoiseTexture.createTexture(
-            "ssao|noise", noiseDim, noiseDim, ColorFormat::RGBA, TextureType::TEXTURE_2D, 1, ndata, nsize,
-            TextureFilter::NEAREST, TextureFilter::NEAREST, TextureWrap::REPEAT, TextureWrap::REPEAT);
-
-    // fullscreen ssao pass (vertexless: no attributes added)
-    ssaoRender.beginLoad(PrimitiveType::TRIANGLES);
-    ssaoRender.setShader(ssaoShader.get());
-    ssaoSlotParams = ssaoShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::SSAO_FS_PARAMS);
-    if (!ssaoRender.endLoad(PIP_RTT, false, true, CullingMode::BACK, WindingOrder::CCW))
+    // fullscreen GTAO pass (vertexless: no attributes added)
+    gtaoRender.beginLoad(PrimitiveType::TRIANGLES);
+    gtaoRender.setShader(gtaoShader.get());
+    gtaoSlotParams = gtaoShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::GTAO_FS_PARAMS);
+    if (!gtaoRender.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
         return;
 
     // fullscreen blur pass
-    ssaoBlurRender.beginLoad(PrimitiveType::TRIANGLES);
-    ssaoBlurRender.setShader(ssaoBlurShader.get());
-    ssaoBlurSlotParams = ssaoBlurShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::SSAO_BLUR_FS_PARAMS);
-    if (!ssaoBlurRender.endLoad(PIP_RTT, false, true, CullingMode::BACK, WindingOrder::CCW))
+    gtaoBlurRender.beginLoad(PrimitiveType::TRIANGLES);
+    gtaoBlurRender.setShader(gtaoBlurShader.get());
+    gtaoBlurSlotParams = gtaoBlurShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::GTAO_BLUR_FS_PARAMS);
+    if (!gtaoBlurRender.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
         return;
 
-    ssaoLoaded = true;
+    gtaoLoaded = true;
 }
 
-void RenderSystem::destroySSAO(){
-    if (ssaoLoaded){
-        ssaoRender.destroy();
-        ssaoBlurRender.destroy();
-        ssaoNoiseTexture.destroyTexture();
+void RenderSystem::destroyGTAO(){
+    if (gtaoLoaded){
+        gtaoRender.destroy();
+        gtaoBlurRender.destroy();
     }
-    if (ssaoShader){
-        ssaoShader.reset();
-        ShaderPool::remove(ShaderType::SSAO, 0);
+    if (gtaoShader){
+        gtaoShader.reset();
+        ShaderPool::remove(ShaderType::GTAO, 0);
     }
-    if (ssaoBlurShader){
-        ssaoBlurShader.reset();
-        ShaderPool::remove(ShaderType::SSAO_BLUR, 0);
+    if (gtaoBlurShader){
+        gtaoBlurShader.reset();
+        ShaderPool::remove(ShaderType::GTAO_BLUR, 0);
     }
 
-    ssaoDepthFramebuffer.destroy();
-    ssaoFramebuffer.destroy();
-    ssaoBlurFramebuffer.destroy();
+    depthPrePassFramebuffer.destroy();
+    gtaoFramebuffer.destroy();
+    gtaoBlurFramebuffer.destroy();
 
-    ssaoWidth = 0;
-    ssaoHeight = 0;
-    ssaoSlotParams = -1;
-    ssaoBlurSlotParams = -1;
-    ssaoLoaded = false;
-    currentSSAOTexture = NULL;
+    gtaoWidth = 0;
+    gtaoHeight = 0;
+    gtaoSlotParams = -1;
+    gtaoBlurSlotParams = -1;
+    gtaoLoaded = false;
+    currentGTAOTexture = NULL;
 }
 
-// only the depth pre-pass target, for water and post-process depth without SSAO
+// depth pre-pass target, for GTAO and scene depth without SSR
 bool RenderSystem::ensureDepthPrePassFramebuffer(unsigned int width, unsigned int height){
     if (width == 0 || height == 0)
         return false;
 
-    if (ssaoDepthFramebuffer.isCreated() && ssaoDepthFramebuffer.getWidth() == width && ssaoDepthFramebuffer.getHeight() == height)
+    if (depthPrePassFramebuffer.isCreated() && depthPrePassFramebuffer.getWidth() == width && depthPrePassFramebuffer.getHeight() == height)
         return true;
 
-    ssaoDepthFramebuffer.destroy();
+    depthPrePassFramebuffer.destroy();
 
     // depth pre-pass target: packed depth in color, sampled point-exact
-    ssaoDepthFramebuffer.setWidth(width);
-    ssaoDepthFramebuffer.setHeight(height);
-    ssaoDepthFramebuffer.setMinFilter(TextureFilter::NEAREST);
-    ssaoDepthFramebuffer.setMagFilter(TextureFilter::NEAREST);
-    ssaoDepthFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
-    ssaoDepthFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
-    ssaoDepthFramebuffer.create();
+    depthPrePassFramebuffer.setWidth(width);
+    depthPrePassFramebuffer.setHeight(height);
+    depthPrePassFramebuffer.setMinFilter(TextureFilter::NEAREST);
+    depthPrePassFramebuffer.setMagFilter(TextureFilter::NEAREST);
+    depthPrePassFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
+    depthPrePassFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
+    depthPrePassFramebuffer.create();
 
-    return ssaoDepthFramebuffer.isCreated();
+    return depthPrePassFramebuffer.isCreated();
 }
 
-bool RenderSystem::ensureSSAOFramebuffers(unsigned int width, unsigned int height){
-    if (!ensureDepthPrePassFramebuffer(width, height))
+bool RenderSystem::ensureGTAOFramebuffers(unsigned int width, unsigned int height){
+    if (width == 0 || height == 0)
         return false;
 
-    if (ssaoFramebuffer.isCreated() && ssaoBlurFramebuffer.isCreated() && ssaoWidth == width && ssaoHeight == height)
+    // AO only, depth stays full size
+    if (scene->isGTAOHalfResolution()){
+        width = std::max(width / 2, 1u);
+        height = std::max(height / 2, 1u);
+    }
+
+    if (gtaoFramebuffer.isCreated() && gtaoBlurFramebuffer.isCreated() && gtaoWidth == width && gtaoHeight == height)
         return true;
 
-    ssaoFramebuffer.destroy();
-    ssaoBlurFramebuffer.destroy();
+    gtaoFramebuffer.destroy();
+    gtaoBlurFramebuffer.destroy();
 
-    ssaoFramebuffer.setWidth(width);
-    ssaoFramebuffer.setHeight(height);
-    ssaoFramebuffer.setMinFilter(TextureFilter::NEAREST);
-    ssaoFramebuffer.setMagFilter(TextureFilter::NEAREST);
-    ssaoFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
-    ssaoFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
-    ssaoFramebuffer.create();
+    gtaoFramebuffer.setWidth(width);
+    gtaoFramebuffer.setHeight(height);
+    gtaoFramebuffer.setMinFilter(TextureFilter::NEAREST);
+    gtaoFramebuffer.setMagFilter(TextureFilter::NEAREST);
+    gtaoFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
+    gtaoFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
+    gtaoFramebuffer.create();
 
     // blurred AO is sampled bilinearly by the lit meshes
-    ssaoBlurFramebuffer.setWidth(width);
-    ssaoBlurFramebuffer.setHeight(height);
-    ssaoBlurFramebuffer.setMinFilter(TextureFilter::LINEAR);
-    ssaoBlurFramebuffer.setMagFilter(TextureFilter::LINEAR);
-    ssaoBlurFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
-    ssaoBlurFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
-    ssaoBlurFramebuffer.create();
+    gtaoBlurFramebuffer.setWidth(width);
+    gtaoBlurFramebuffer.setHeight(height);
+    gtaoBlurFramebuffer.setMinFilter(TextureFilter::LINEAR);
+    gtaoBlurFramebuffer.setMagFilter(TextureFilter::LINEAR);
+    gtaoBlurFramebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
+    gtaoBlurFramebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
+    gtaoBlurFramebuffer.create();
 
-    ssaoWidth = width;
-    ssaoHeight = height;
+    gtaoWidth = width;
+    gtaoHeight = height;
 
-    return ssaoFramebuffer.isCreated() && ssaoBlurFramebuffer.isCreated();
+    return gtaoFramebuffer.isCreated() && gtaoBlurFramebuffer.isCreated();
 }
 
-void RenderSystem::renderSSAO(CameraComponent& camera, TextureRender* sharedDepth){
-    loadSSAO();
-    if (!ssaoLoaded)
+void RenderSystem::renderGTAO(CameraComponent& camera, TextureRender* sharedDepth){
+    loadGTAO();
+    if (!gtaoLoaded)
         return;
 
     unsigned int w = (unsigned int)Engine::getViewRect().getWidth();
     unsigned int h = (unsigned int)Engine::getViewRect().getHeight();
-    if (isFixedResolutionActive() && !camera.renderToTexture){
+    if (camera.renderToTexture && camera.framebuffer){
+        w = camera.framebuffer->getWidth();
+        h = camera.framebuffer->getHeight();
+    }else if (isFixedResolutionActive()){
         // the main color pass renders into the fixed-resolution target, so the
         // AO buffer must match it (meshes convert gl_FragCoord with these sizes)
-        w = scene->getFixedResolutionWidth();
-        h = scene->getFixedResolutionHeight();
+        w = fixedResWidth;
+        h = fixedResHeight;
     }
-    if (!ensureSSAOFramebuffers(w, h))
+    if (!ensureGTAOFramebuffers(w, h))
         return;
 
     Matrix4 renderProj = camera.projectionMatrix;
 
     // --- 1. depth + normal source: reuse the SSR G-buffer (packed depth in color[0],
-    // view-space normal in color[1]) when available, otherwise run the SSAO depth
+    // view-space normal in color[1]) when available, otherwise run the depth
     // pre-pass and reconstruct the normal from the depth gradient in the shader ---
     bool useGBufferNormal = (sharedDepth != nullptr);
     TextureRender* depthTexture = sharedDepth;
     TextureRender* normalTexture; // G-buffer normal when shared, else an unused placeholder
     if (!depthTexture){
+        if (!ensureDepthPrePassFramebuffer(w, h))
+            return;
         renderDepthPrePass(camera);
-        depthTexture = &ssaoDepthFramebuffer.getRender().getColorTexture();
-        normalTexture = depthTexture; // placeholder binding; not sampled (params.w = 0)
+        depthTexture = &depthPrePassFramebuffer.getRender().getColorTexture();
+        normalTexture = depthTexture; // placeholder binding; not sampled (flags.x = 0)
     }else{
         normalTexture = &gbufferFramebuffer.getRender().getColorAttachmentTexture(1);
     }
 
-    // --- 2. ssao pass (kernel was filled once in loadSSAO) ---
-    fs_ssao.projection = renderProj;
-    fs_ssao.invProjection = renderProj.inverse();
-    fs_ssao.params = Vector4(scene->getSSAORadius(), scene->getSSAOBias(), scene->getSSAOIntensity(), useGBufferNormal ? 1.0f : 0.0f);
-    // xy = noise tiling (4x4), zw = inverse depth-texture size (neighbour taps for normals)
-    fs_ssao.noiseScale = Vector4((float)w / 4.0f, (float)h / 4.0f, 1.0f / (float)w, 1.0f / (float)h);
+    // --- 2. GTAO pass ---
+    Matrix4 invProj = renderProj.inverse();
+    bool ortho = (renderProj[2][3] == 0.0f);
+    Vector2 ndcOffset = ortho ? Vector2(-renderProj[3][0], -renderProj[3][1]) : Vector2(renderProj[2][0], renderProj[2][1]);
+    fs_gtao.params = Vector4(std::max(scene->getGTAORadius(), 0.0f), std::max(scene->getGTAOThinOccluders(), 0.0f), renderProj[0][0] * (float)w * 0.5f,
+                             (renderProj[0][0] * (float)w) / (renderProj[1][1] * (float)h));
+    fs_gtao.screen = Vector4(1.0f / (float)w, 1.0f / (float)h, (float)w / (float)gtaoWidth, (float)h / (float)gtaoHeight);
+    fs_gtao.ndcToView = Vector4(1.0f / renderProj[0][0], 1.0f / renderProj[1][1], ndcOffset.x / renderProj[0][0], ndcOffset.y / renderProj[1][1]);
+    fs_gtao.depthParams = Vector4(invProj[2][2], invProj[3][2], invProj[2][3], invProj[3][3]);
+    fs_gtao.flags = Vector4(useGBufferNormal ? 1.0f : 0.0f, ortho ? 1.0f : 0.0f, 0.0f, 0.0f);
 
-    ssaoPassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0));
-    ssaoPassRender.startRenderPass(&ssaoFramebuffer.getRender());
-    if (ssaoRender.beginDraw(PIP_RTT)){
-        ShaderData& sd = ssaoShader.get()->shaderData;
-        ssaoRender.addTexture(sd.getTextureIndex(TextureShaderType::DEPTHTEXTURE), ShaderStageType::FRAGMENT, depthTexture);
-        ssaoRender.addTexture(sd.getTextureIndex(TextureShaderType::GBUFFERTEXTURE), ShaderStageType::FRAGMENT, normalTexture);
-        ssaoRender.addTexture(sd.getTextureIndex(TextureShaderType::NOISETEXTURE), ShaderStageType::FRAGMENT, &ssaoNoiseTexture);
-        ssaoRender.applyUniformBlock(ssaoSlotParams, sizeof(fs_ssao_t), &fs_ssao);
-        ssaoRender.draw(0, 3, 1);
+    prePassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0));
+    prePassRender.startRenderPass(&gtaoFramebuffer.getRender());
+    if (gtaoRender.beginDraw(PIP_RTT_NOBLEND)){
+        ShaderData& sd = gtaoShader.get()->shaderData;
+        gtaoRender.addTexture(sd.getTextureIndex(TextureShaderType::DEPTHTEXTURE), ShaderStageType::FRAGMENT, depthTexture);
+        gtaoRender.addTexture(sd.getTextureIndex(TextureShaderType::GBUFFERTEXTURE), ShaderStageType::FRAGMENT, normalTexture);
+        gtaoRender.applyUniformBlock(gtaoSlotParams, sizeof(fs_gtao_t), &fs_gtao);
+        gtaoRender.draw(0, 3, 1);
     }
-    ssaoPassRender.endRenderPass();
+    prePassRender.endRenderPass();
 
-    // --- 3. blur pass ---
-    fs_ssao_blur.texelSize = Vector4(1.0f / (float)w, 1.0f / (float)h, 0.0, 0.0);
+    // --- 3. blur pass, kept to each surface by depth ---
+    fs_gtao_blur.texelSize = Vector4(1.0f / (float)gtaoWidth, 1.0f / (float)gtaoHeight, std::max(scene->getGTAOIntensity(), 0.0f), 0.0f);
+    fs_gtao_blur.depthParams = fs_gtao.depthParams;
+    fs_gtao_blur.screen = fs_gtao.screen;
 
-    ssaoPassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0));
-    ssaoPassRender.startRenderPass(&ssaoBlurFramebuffer.getRender());
-    if (ssaoBlurRender.beginDraw(PIP_RTT)){
-        ShaderData& bd = ssaoBlurShader.get()->shaderData;
-        ssaoBlurRender.addTexture(bd.getTextureIndex(TextureShaderType::SSAOTEXTURE), ShaderStageType::FRAGMENT, &ssaoFramebuffer.getRender().getColorTexture());
-        ssaoBlurRender.applyUniformBlock(ssaoBlurSlotParams, sizeof(fs_ssao_blur_t), &fs_ssao_blur);
-        ssaoBlurRender.draw(0, 3, 1);
+    prePassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0));
+    prePassRender.startRenderPass(&gtaoBlurFramebuffer.getRender());
+    if (gtaoBlurRender.beginDraw(PIP_RTT_NOBLEND)){
+        ShaderData& bd = gtaoBlurShader.get()->shaderData;
+        gtaoBlurRender.addTexture(bd.getTextureIndex(TextureShaderType::GTAOTEXTURE), ShaderStageType::FRAGMENT, &gtaoFramebuffer.getRender().getColorTexture());
+        gtaoBlurRender.addTexture(bd.getTextureIndex(TextureShaderType::DEPTHTEXTURE), ShaderStageType::FRAGMENT, depthTexture);
+        gtaoBlurRender.applyUniformBlock(gtaoBlurSlotParams, sizeof(fs_gtao_blur_t), &fs_gtao_blur);
+        gtaoBlurRender.draw(0, 3, 1);
     }
-    ssaoPassRender.endRenderPass();
+    prePassRender.endRenderPass();
 
-    currentSSAOTexture = &ssaoBlurFramebuffer.getRender().getColorTexture();
+    currentGTAOTexture = &gtaoBlurFramebuffer.getRender().getColorTexture();
 }
 
 void RenderSystem::renderDepthPrePass(CameraComponent& camera){
     // Logical (un-flipped) matrices: flipY reverses winding but PIP_DEPTH does not
     // compensate (only PIP_RTT reverses winding on GL). The depth buffer therefore
-    // stays in logical orientation; SSAO/SSR consumers flip Y on GL when sampling.
+    // stays in logical orientation; GTAO/SSR consumers flip Y on GL when sampling.
     Matrix4 renderVP = camera.viewProjectionMatrix;
 
-    ssaoPassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0)); // background -> depth ~1.0
-    ssaoPassRender.startRenderPass(&ssaoDepthFramebuffer.getRender());
-    passResolution = Vector2((float)ssaoDepthFramebuffer.getWidth(), (float)ssaoDepthFramebuffer.getHeight());
+    prePassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0)); // background -> depth ~1.0
+    prePassRender.startRenderPass(&depthPrePassFramebuffer.getRender());
+    passResolution = Vector2((float)depthPrePassFramebuffer.getWidth(), (float)depthPrePassFramebuffer.getHeight());
 
     auto transforms = scene->getComponentArray<Transform>();
     for (int i = 0; i < transforms->size(); i++){
@@ -5350,17 +5879,17 @@ void RenderSystem::renderDepthPrePass(CameraComponent& camera){
             continue;
 
         MeshComponent& mesh = scene->getComponent<MeshComponent>(entity);
-        if (!transform.visible || mesh.transparent)
+        if (!transform.visibleInHierarchy || mesh.transparent || mesh.readsSceneColor || mesh.readsSceneDepth)
             continue;
 
         InstancedMeshComponent* instmesh = scene->findComponent<InstancedMeshComponent>(entity);
         TerrainComponent* terrain = scene->findComponent<TerrainComponent>(entity);
         TilemapComponent* tilemap = scene->findComponent<TilemapComponent>(entity);
 
-        vs_depth_t params = {transform.modelMatrix, renderVP, renderVP * transform.modelMatrix};
+        vs_depth_t params = {transform.modelMatrix, renderVP, renderVP * transform.modelMatrix, transform.normalMatrix};
         drawMeshDepth(mesh, transform, camera.farClip, camera.frustumPlanes, params, instmesh, terrain, tilemap, true, PIP_DEPTH, 0, &mainLodView);
     }
-    ssaoPassRender.endRenderPass();
+    prePassRender.endRenderPass();
 
     depthPrePassRendered = true;
 }
@@ -5395,6 +5924,7 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
     if (!mesh.loaded || mesh.needReload)
         return true;
 
+
     if (terrain && terrain->needUpdateTexture){
         return false;
     }
@@ -5410,6 +5940,7 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
     unsigned int instanceCount = draw.instanceCount;
 
     updateMeshBuffers(mesh);
+    writeParameters(mesh, scene);
 
     // the G-buffer pass renders the main camera's selection (view 0)
     if (terrain){
@@ -5434,7 +5965,8 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
 
         if (mesh.submeshes[i].needUpdateGBufferTexture){
             ShaderData& gbufferShaderData = mesh.submeshes[i].gbufferShader.get()->shaderData;
-            if (loadGBufferTextures(mesh.submeshes[i].material, gbufferShaderData, mesh.submeshes[i].gbufferRender)){
+            if (loadGBufferTextures(mesh.submeshes[i].material, gbufferShaderData, mesh.submeshes[i].gbufferRender) &&
+                    loadShaderTextures(mesh.submeshes[i].material.shaderTextures, gbufferShaderData, mesh.submeshes[i].gbufferRender)){
                 mesh.submeshes[i].needUpdateGBufferTexture = false;
             }
         }
@@ -5447,7 +5979,7 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
             return false;
         }
 
-        gbufferRender.applyUniformBlock(mesh.submeshes[i].slotVSGBufferParams, sizeof(vs_gbuffer_t), &vsGBufferParams);
+        gbufferRender.applyUniformBlock(mesh.submeshes[i].slotVSGBufferParams, std::min((unsigned int)sizeof(vs_gbuffer_t), mesh.submeshes[i].sizeVSGBufferParams), &vsGBufferParams);
 
         fs_gbuffer_material_t mat;
         // IBL source code of the object (renderGBufferPass), 0 for submeshes without IBL
@@ -5458,7 +5990,11 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
             : -1.0f;
         mat.params = Vector4(material.roughnessFactor, material.metallicFactor, iblSource, alphaCutoff);
         mat.baseColorFactor = mesh.submeshes[i].material.baseColorFactor;
+        // unlit: no emissive, flagged in w
+        const bool unlit = drawsUnlit(mesh.submeshes[i]);
+        mat.emissiveFactor = unlit ? Vector4(0.0f, 0.0f, 0.0f, 1.0f) : Vector4(material.emissiveFactor.x, material.emissiveFactor.y, material.emissiveFactor.z, 0.0f);
         gbufferRender.applyUniformBlock(mesh.submeshes[i].slotFSGBufferMaterial, sizeof(fs_gbuffer_material_t), &mat);
+        gbufferRender.applyUniformBlock(mesh.submeshes[i].slotVSGBufferSprite, sizeof(float) * 4, &mesh.submeshes[i].textureRect);
 
         if (mesh.submeshes[i].hasSkinning){
             applySkinningUniform(gbufferRender, mesh.submeshes[i].slotVSGBufferSkinning, mesh, mesh.submeshes[i]);
@@ -5469,6 +6005,13 @@ bool RenderSystem::drawMeshGBuffer(Entity entity, MeshComponent& mesh, Transform
             }else{
                 gbufferRender.applyUniformBlock(mesh.submeshes[i].slotVSGBufferMorphTarget, sizeof(float) * MAX_MORPHTARGETS / 2, &mesh.morphWeights);
             }
+        }
+        if (mesh.submeshes[i].gbufferParamsVS.slot != -1 || mesh.submeshes[i].gbufferParamsFS.slot != -1){
+            ShaderEffectView passView = effectView;
+            passView.pass = ShaderPass::GBUFFER;
+            passView.flipY = false;
+            applyVertexParameters(gbufferRender, mesh.submeshes[i].gbufferParamsVS, mesh, transform, passView, passResolution);
+            applyFragmentParameters(gbufferRender, mesh.submeshes[i].gbufferParamsFS, passView, passResolution, true);
         }
 
         if (terrain){
@@ -5504,6 +6047,7 @@ void RenderSystem::renderGBufferPass(CameraComponent& camera){
 
     gbufferPassRender.setClearColor(Vector4(1.0, 1.0, 1.0, 1.0)); // color[0] background -> depth ~1.0
     gbufferPassRender.startRenderPass(&gbufferFramebuffer.getRender());
+    passResolution = Vector2((float)gbufferFramebuffer.getWidth(), (float)gbufferFramebuffer.getHeight());
 
     // composite probe slots, given in first-use order
     ssrProbeCount = 0;
@@ -5518,7 +6062,7 @@ void RenderSystem::renderGBufferPass(CameraComponent& camera){
             continue;
 
         MeshComponent& mesh = scene->getComponent<MeshComponent>(entity);
-        if (!transform.visible || mesh.transparent)
+        if (!transform.visibleInHierarchy || mesh.transparent || mesh.readsSceneColor || mesh.readsSceneDepth)
             continue;
 
         InstancedMeshComponent* instmesh = scene->findComponent<InstancedMeshComponent>(entity);
@@ -5568,7 +6112,7 @@ void RenderSystem::renderGBufferPass(CameraComponent& camera){
         Matrix4 viewModel = viewMatrix * transform.modelMatrix;
         Matrix4 normalMatrix = viewModel.inverse().transpose();
 
-        vs_gbuffer_t params = {transform.modelMatrix, renderVP, normalMatrix};
+        vs_gbuffer_t params = {transform.modelMatrix, renderVP, normalMatrix, transform.normalMatrix};
         drawMeshGBuffer(entity, mesh, transform, camera.farClip, camera.frustumPlanes, params, iblCode, instmesh, terrain, tilemap, 0, &mainLodView);
     }
     gbufferPassRender.endRenderPass();
@@ -5656,10 +6200,13 @@ bool RenderSystem::ensureSceneColorFramebuffer(unsigned int width, unsigned int 
     if (width == 0 || height == 0)
         return false;
 
-    if (sceneColorFramebuffer.isCreated() && sceneColorFramebuffer.getWidth() == width && sceneColorFramebuffer.getHeight() == height)
+    const ColorFormat format = getSceneColorFormat();
+    if (sceneColorFramebuffer.isCreated() && sceneColorFramebuffer.getWidth() == width && sceneColorFramebuffer.getHeight() == height &&
+            sceneColorFramebuffer.getColorFormat() == format)
         return true;
 
     sceneColorFramebuffer.destroy();
+    sceneColorFramebuffer.setColorAttachments(1, &format);
 
     // offscreen opaque scene color (sampled bilinearly by ssr.frag); has a depth
     // attachment so the redirected main color pass can depth-test normally.
@@ -5678,13 +6225,17 @@ bool RenderSystem::ensureSSRFramebuffers(unsigned int width, unsigned int height
     if (!ensureSceneColorFramebuffer(width, height))
         return false;
 
-    if (ssrFramebuffer.isCreated() && ssrBlurFramebuffer.isCreated() && ssrWidth == width && ssrHeight == height)
+    // float with HDR, so bright reflections reach the tone curve
+    const ColorFormat format = getSceneColorFormat();
+    if (ssrFramebuffer.isCreated() && ssrBlurFramebuffer.isCreated() && ssrWidth == width && ssrHeight == height &&
+            ssrFramebuffer.getColorFormat() == format)
         return true;
 
     ssrFramebuffer.destroy();
     ssrBlurFramebuffer.destroy();
 
     // reflection color + mask
+    ssrFramebuffer.setColorAttachments(1, &format);
     ssrFramebuffer.setWidth(width);
     ssrFramebuffer.setHeight(height);
     ssrFramebuffer.setMinFilter(TextureFilter::LINEAR);
@@ -5694,6 +6245,7 @@ bool RenderSystem::ensureSSRFramebuffers(unsigned int width, unsigned int height
     ssrFramebuffer.create();
 
     // glossy-blurred reflection (sampled by the composite when blur > 0)
+    ssrBlurFramebuffer.setColorAttachments(1, &format);
     ssrBlurFramebuffer.setWidth(width);
     ssrBlurFramebuffer.setHeight(height);
     ssrBlurFramebuffer.setMinFilter(TextureFilter::LINEAR);
@@ -5788,8 +6340,7 @@ void RenderSystem::renderSSR(CameraComponent& camera, FramebufferRender* destina
             SkyComponent& sky = skys->getComponentFromIndex(0);
             if (sky.prefilteredMap){
                 prefilteredTexture = sky.prefilteredMap.get();
-                Vector3 linColor = Color::sRGBToLinear(Vector3(sky.color.x, sky.color.y, sky.color.z));
-                fs_composite.envColor = Vector4(linColor.x, linColor.y, linColor.z, Angle::defaultToRad(sky.rotation));
+                fs_composite.envColor = getSkyEnvironment(sky);
             }
         }
     }
@@ -5797,7 +6348,7 @@ void RenderSystem::renderSSR(CameraComponent& camera, FramebufferRender* destina
     ssrPassRender.setClearColor(scene->getBackgroundColor());
     PipelineType compositePip;
     if (destination){
-        ssrPassRender.startRenderPass(destination);
+        startFullscreenPass(ssrPassRender, destination);
         compositePip = PIP_RTT;
     }else{
         ssrPassRender.startRenderPass();
@@ -5813,8 +6364,8 @@ void RenderSystem::renderSSR(CameraComponent& camera, FramebufferRender* destina
         compositeRender.addTexture(cd.getTextureIndex(TextureShaderType::GBUFFERALBEDOTEXTURE), ShaderStageType::FRAGMENT, &gbufferFramebuffer.getRender().getColorAttachmentTexture(2));
         compositeRender.addTexture(compositeOcclusionSlot, ShaderStageType::FRAGMENT, &gbufferFramebuffer.getRender().getColorAttachmentTexture(3));
         compositeRender.addTexture(cd.getTextureIndex(TextureShaderType::PREFILTEREDMAP), ShaderStageType::FRAGMENT, prefilteredTexture);
-        compositeRender.addTexture(cd.getTextureIndex(TextureShaderType::SSAOTEXTURE), ShaderStageType::FRAGMENT,
-                                   currentSSAOTexture ? currentSSAOTexture : &emptyWhite);
+        compositeRender.addTexture(cd.getTextureIndex(TextureShaderType::GTAOTEXTURE), ShaderStageType::FRAGMENT,
+                                   currentGTAOTexture ? currentGTAOTexture : &emptyWhite);
         for (int s = 0; s < SSR_PROBE_SLOTS; s++){
             compositeRender.addTexture(compositeProbeSlots[s], ShaderStageType::FRAGMENT,
                                        s < ssrProbeCount ? ssrProbeTextures[s] : &emptyCubeBlack);
@@ -5834,13 +6385,11 @@ void RenderSystem::loadBlit(){
     if (!blitShader || !blitShader->isCreated())
         return;
 
-    // the blit targets either an offscreen framebuffer (PIP_RTT) or the swapchain
-    // (PIP_DEFAULT, exported builds); PIP_RTT_NODEPTH copies into a camera pass in progress
-    // and PIP_RTT_NOBLEND into the scene copy
+    // copies replace their target, offscreen or the swapchain; PIP_RTT_NODEPTH draws into a camera pass in progress
     blitRender.beginLoad(PrimitiveType::TRIANGLES);
     blitRender.setShader(blitShader.get());
     blitSlotParams = blitShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::BLIT_FS_PARAMS);
-    if (!blitRender.endLoad(PIP_RTT | PIP_DEFAULT | PIP_RTT_NODEPTH | PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
+    if (!blitRender.endLoad(PIP_RTT_NOBLEND | PIP_DEFAULT_NOBLEND | PIP_RTT_NODEPTH, false, true, CullingMode::BACK, WindingOrder::CCW))
         return;
 
     blitLoaded = true;
@@ -5890,6 +6439,14 @@ bool RenderSystem::ensureFixedResFramebuffer(unsigned int width, unsigned int he
     return fixedResFramebuffer.isCreated();
 }
 
+void RenderSystem::startFullscreenPass(CameraRender& passRender, FramebufferRender* target){
+    passRender.setClearColor(scene->getBackgroundColor());
+    passRender.startRenderPass(target);
+    if (Engine::getFramebuffer() && target == &Engine::getFramebuffer()->getRender()){
+        passRender.applyViewport(Engine::getViewRect());
+    }
+}
+
 void RenderSystem::renderBlit(TextureRender* source, FramebufferRender* destination, const Rect* viewport){
     // bars outside the viewport keep the background color (same as the direct
     // path, which clears the whole destination before applying the viewport)
@@ -5906,7 +6463,7 @@ void RenderSystem::renderBlit(TextureRender* source, FramebufferRender* destinat
     }
 
     // the source was rendered flipped (PIP_RTT) but the GL swapchain is not
-    drawBlit(source, destination ? PIP_RTT : PIP_DEFAULT, !destination && Engine::isOpenGL());
+    drawBlit(source, destination ? PIP_RTT_NOBLEND : PIP_DEFAULT_NOBLEND, !destination && Engine::isOpenGL());
     blitPassRender.endRenderPass();
 }
 
@@ -5936,10 +6493,13 @@ bool RenderSystem::ensureSceneCopyFramebuffer(unsigned int width, unsigned int h
     if (width == 0 || height == 0)
         return false;
 
-    if (sceneCopyFramebuffer.isCreated() && sceneCopyFramebuffer.getWidth() == width && sceneCopyFramebuffer.getHeight() == height)
+    const ColorFormat format = getSceneColorFormat();
+    if (sceneCopyFramebuffer.isCreated() && sceneCopyFramebuffer.getWidth() == width && sceneCopyFramebuffer.getHeight() == height &&
+            sceneCopyFramebuffer.getColorFormat() == format)
         return true;
 
     sceneCopyFramebuffer.destroy();
+    sceneCopyFramebuffer.setColorAttachments(1, &format);
     sceneCopyFramebuffer.setWidth(width);
     sceneCopyFramebuffer.setHeight(height);
     sceneCopyFramebuffer.setMinFilter(TextureFilter::LINEAR);
@@ -5968,12 +6528,12 @@ void RenderSystem::needUpdatePostProcessUniforms(){
 
 void RenderSystem::needUpdateDefaultShaderUniforms(ShaderType type){
     switch (type){
-        case ShaderType::MESH:   flagInheritedUniforms(scene->getComponentArray<MeshComponent>());   break;
-        case ShaderType::UI:     flagInheritedUniforms(scene->getComponentArray<UIComponent>());     break;
-        case ShaderType::SKYBOX: flagInheritedUniforms(scene->getComponentArray<SkyComponent>());    break;
-        case ShaderType::POINTS: flagInheritedUniforms(scene->getComponentArray<PointsComponent>()); break;
-        case ShaderType::LINES:  flagInheritedUniforms(scene->getComponentArray<LinesComponent>());  break;
-        case ShaderType::WATER:  flagInheritedUniforms(scene->getComponentArray<WaterComponent>());  break;
+        case ShaderType::MESH:   flagInheritedMaterials(scene->getComponentArray<MeshComponent>());                          break;
+        case ShaderType::UI:     flagInheritedUniforms(scene->getComponentArray<UIComponent>(), &UIComponent::shader);         break;
+        case ShaderType::SKYBOX: flagInheritedUniforms(scene->getComponentArray<SkyComponent>(), &SkyComponent::shader);       break;
+        case ShaderType::POINTS: flagInheritedUniforms(scene->getComponentArray<PointsComponent>(), &PointsComponent::shader); break;
+        case ShaderType::LINES:  flagInheritedUniforms(scene->getComponentArray<LinesComponent>(), &LinesComponent::shader);   break;
+        case ShaderType::WATER:  flagInheritedUniforms(scene->getComponentArray<WaterComponent>(), &WaterComponent::shader);   break;
         default: break;
     }
 }
@@ -6003,7 +6563,7 @@ void RenderSystem::loadPostProcess(){
         PostProcessRuntime pass;
         pass.passIndex = i;
 
-        // an empty path is the built-in passthrough, also the fallback of a failed fork
+        // empty for the built-in passthrough, also on failure
         pass.customId = ShaderPool::registerCustomShader(passes[i].shader);
         pass.shader = ShaderPool::get(ShaderType::POSTPROCESS, 0, pass.customId);
         if (pass.customId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::POSTPROCESS, 0, pass.customId)){
@@ -6015,27 +6575,31 @@ void RenderSystem::loadPostProcess(){
         if (!pass.shader || !pass.shader->isCreated())
             return;
 
+        ShaderData& sd = pass.shader.get()->shaderData;
         pass.render.beginLoad(PrimitiveType::TRIANGLES);
         pass.render.setShader(pass.shader.get());
+        pass.textures = passes[i].textures;
+        if (!loadShaderTextures(pass.textures, sd, pass.render))
+            return;
         // the chain never targets the swapchain directly, renderPostProcess blits for that
-        if (!pass.render.endLoad(PIP_RTT, false, true, CullingMode::BACK, WindingOrder::CCW))
+        if (!pass.render.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
             return;
 
-        ShaderData& sd = pass.shader.get()->shaderData;
         pass.slotSceneColor = sd.getTextureIndexByName("u_sceneColorTexture");
         pass.slotDepth = sd.getTextureIndexByName("u_depthTexture");
         pass.slotGBuffer = sd.getTextureIndexByName("u_gbufferTexture");
-        pass.slotSSAO = sd.getTextureIndexByName("u_ssaoTexture");
+        pass.slotGTAO = sd.getTextureIndexByName("u_gtaoTexture");
 
         if (pass.slotDepth.first != -1)
             postProcessNeedsDepth = true;
         if (pass.slotGBuffer.first != -1)
             postProcessNeedsGBuffer = true;
 
-        // stored by name, so a renamed or removed member just drops
-        if (pass.params.resolve(sd, "u_fs_postParams")){
-            pass.params.writeValues(passes[i].uniforms);
-        }
+        // stored by name, so a renamed or removed parameter just drops
+        pass.paramsVS.resolve(sd, "u_vs_params", ShaderStageType::VERTEX);
+        pass.paramsFS.resolve(sd, "u_fs_params", ShaderStageType::FRAGMENT);
+        pass.paramsVS.writeObject(passes[i].uniforms);
+        pass.paramsFS.writeObject(passes[i].uniforms);
 
         postProcessPasses.push_back(std::move(pass));
     }
@@ -6046,14 +6610,16 @@ void RenderSystem::loadPostProcess(){
 
 // rewrites the pass values from the scene chain, keeping the compiled shaders
 void RenderSystem::updatePostProcessUniforms(){
-    if (!postProcessNeedUpdateUniforms || !postProcessLoaded)
+    // a pending reload rewrites them all, and the scene indices may have moved
+    if (!postProcessNeedUpdateUniforms || !postProcessLoaded || postProcessNeedReload)
         return;
 
     const std::vector<PostProcessPass>& passes = scene->getPostProcessPasses();
     for (int i = 0; i < (int)postProcessPasses.size(); i++){
         PostProcessRuntime& pass = postProcessPasses[i];
         if (pass.passIndex < (int)passes.size()){
-            pass.params.writeValues(passes[pass.passIndex].uniforms);
+            pass.paramsVS.writeObject(passes[pass.passIndex].uniforms);
+            pass.paramsFS.writeObject(passes[pass.passIndex].uniforms);
         }
     }
 
@@ -6084,12 +6650,15 @@ bool RenderSystem::ensurePostProcessFramebuffers(unsigned int width, unsigned in
     if (width == 0 || height == 0)
         return false;
 
-    if (postProcessFramebuffer[0].isCreated() && postProcessWidth == width && postProcessHeight == height)
+    const ColorFormat format = getSceneColorFormat();
+    if (postProcessFramebuffer[0].isCreated() && postProcessWidth == width && postProcessHeight == height &&
+            postProcessFramebuffer[0].getColorFormat() == format)
         return true;
 
     // the chain ping-pongs between the two; its last pass writes the real destination
     for (int i = 0; i < 2; i++){
         postProcessFramebuffer[i].destroy();
+        postProcessFramebuffer[i].setColorAttachments(1, &format);
         postProcessFramebuffer[i].setWidth(width);
         postProcessFramebuffer[i].setHeight(height);
         postProcessFramebuffer[i].setMinFilter(TextureFilter::LINEAR);
@@ -6105,53 +6674,92 @@ bool RenderSystem::ensurePostProcessFramebuffers(unsigned int width, unsigned in
     return postProcessFramebuffer[0].isCreated() && postProcessFramebuffer[1].isCreated();
 }
 
-void RenderSystem::renderPostProcess(FramebufferRender* destination){
-    // depth is the SSR G-buffer or the chain's own pre-pass; the G-buffer
-    // normal/roughness only exists while SSR is on
-    TextureRender* depthTexture = &emptyBlack;
+bool RenderSystem::preparePostProcess(unsigned int width, unsigned int height, bool& bloom, bool& toneMapping){
+    const bool wantsBloom = scene->isBloomEnabled();
+    const bool wantsToneMapping = needsToneMapping();
+    if (wantsBloom){
+        loadBloom();
+    }
+    if (wantsToneMapping){
+        loadToneMapping();
+    }
+
+    const bool runsPasses = postProcessLoaded && !postProcessPasses.empty();
+    const bool bloomReady = wantsBloom && bloomLoaded;
+    const bool toneMappingReady = wantsToneMapping && toneMappingLoaded;
+    bloom = false;
+    toneMapping = false;
+    if (!(runsPasses || bloomReady || toneMappingReady) || !ensurePostProcessFramebuffers(width, height))
+        return false;
+
+    // a view too small to halve has no bloom levels
+    bloom = bloomReady && ensureBloomFramebuffers(width, height);
+    toneMapping = toneMappingReady;
+    return runsPasses || bloom || toneMapping;
+}
+
+void RenderSystem::renderPostProcess(FramebufferRender* destination, bool bloom, bool toneMapping){
+    // depth of this frame; the G-buffer normal only exists while SSR is on
+    TextureRender* depthTexture = currentSceneDepthTexture ? currentSceneDepthTexture : &emptyBlack;
     TextureRender* gbufferTexture = &emptyBlack;
     if (postProcessNeedsGBuffer && gbufferFramebuffer.isCreated()){
         gbufferTexture = &gbufferFramebuffer.getRender().getColorAttachmentTexture(1);
     }
-    if (postProcessNeedsDepth){
-        if (gbufferFramebuffer.isCreated()){
-            depthTexture = &gbufferFramebuffer.getRender().getColorAttachmentTexture(0);
-        }else if (ssaoDepthFramebuffer.isCreated()){
-            depthTexture = &ssaoDepthFramebuffer.getRender().getColorTexture();
-        }
-    }
-    TextureRender* ssaoTexture = currentSSAOTexture ? currentSSAOTexture : &emptyWhite;
+    TextureRender* gtaoTexture = currentGTAOTexture ? currentGTAOTexture : &emptyWhite;
 
     // the color pass (or the SSR composite) was redirected into buffer 0
     TextureRender* input = &postProcessFramebuffer[0].getRender().getColorTexture();
     int pingPong = 1;
 
+    // the engine stages run alone while the user passes are still loading
+    const int passCount = postProcessLoaded ? (int)postProcessPasses.size() : 0;
+    int stagesLeft = (bloom ? 1 : 0) + (toneMapping ? 1 : 0) + passCount;
+
+    // the last stage writes the destination, the others the next buffer
+    auto nextTarget = [&](){
+        return (destination && --stagesLeft == 0) ? destination : &postProcessFramebuffer[pingPong].getRender();
+    };
+    auto advance = [&](FramebufferRender* target){
+        if (target != destination){
+            input = &target->getColorTexture();
+            pingPong = 1 - pingPong;
+        }
+    };
+
+    if (bloom){
+        FramebufferRender* target = nextTarget();
+        renderBloom(input, target);
+        advance(target);
+    }
+
+    if (toneMapping){
+        FramebufferRender* target = nextTarget();
+        renderToneMapping(input, target);
+        advance(target);
+    }
+
     updatePostProcessUniforms();
 
-    for (int i = 0; i < (int)postProcessPasses.size(); i++){
+    for (int i = 0; i < passCount; i++){
         PostProcessRuntime& pass = postProcessPasses[i];
-        bool writeDestination = destination && (i + 1 == (int)postProcessPasses.size());
+        FramebufferRender* target = nextTarget();
 
-        if (writeDestination){
-            postProcessPassRender.startRenderPass(destination);
-        }else{
-            postProcessPassRender.startRenderPass(&postProcessFramebuffer[pingPong].getRender());
-        }
-
-        if (pass.render.beginDraw(PIP_RTT)){
+        startFullscreenPass(postProcessPassRender, target);
+        if (pass.render.beginDraw(PIP_RTT_NOBLEND)){
+            if (ShaderTextures::isFramebufferOutdated(pass.textures))
+                loadShaderTextures(pass.textures, pass.shader.get()->shaderData, pass.render);
             pass.render.addTexture(pass.slotSceneColor, ShaderStageType::FRAGMENT, input);
             pass.render.addTexture(pass.slotDepth, ShaderStageType::FRAGMENT, depthTexture);
             pass.render.addTexture(pass.slotGBuffer, ShaderStageType::FRAGMENT, gbufferTexture);
-            pass.render.addTexture(pass.slotSSAO, ShaderStageType::FRAGMENT, ssaoTexture);
-            applyCustomUniforms(pass.render, pass.params, frameTime, Vector2((float)postProcessWidth, (float)postProcessHeight));
+            pass.render.addTexture(pass.slotGTAO, ShaderStageType::FRAGMENT, gtaoTexture);
+            const Vector2 resolution((float)postProcessWidth, (float)postProcessHeight);
+            applyParameters(pass.render, pass.paramsVS, effectView, resolution);
+            applyFragmentParameters(pass.render, pass.paramsFS, effectView, resolution, false);
             pass.render.draw(0, 3, 1);
         }
         postProcessPassRender.endRenderPass();
 
-        if (!writeDestination){
-            input = &postProcessFramebuffer[pingPong].getRender().getColorTexture();
-            pingPong = 1 - pingPong;
-        }
+        advance(target);
     }
 
     // the swapchain is written by the blit pass, which handles the GL orientation flip
@@ -6159,6 +6767,223 @@ void RenderSystem::renderPostProcess(FramebufferRender* destination){
         const Rect viewport = Engine::getViewRect();
         renderBlit(input, nullptr, &viewport);
     }
+}
+
+void RenderSystem::loadBloom(){
+    if (bloomLoaded)
+        return;
+
+    // the shaders may still be building (async in the editor)
+    bloomDownShader = ShaderPool::get(ShaderType::BLOOM_DOWNSAMPLE, 0);
+    bloomUpShader = ShaderPool::get(ShaderType::BLOOM_UPSAMPLE, 0);
+    if (!bloomDownShader || !bloomDownShader->isCreated() || !bloomUpShader || !bloomUpShader->isCreated())
+        return;
+
+    bloomDownRender.beginLoad(PrimitiveType::TRIANGLES);
+    bloomDownRender.setShader(bloomDownShader.get());
+    bloomDownSlotParams = bloomDownShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::BLOOM_DOWNSAMPLE_FS_PARAMS);
+    if (!bloomDownRender.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
+        return;
+
+    bloomUpRender.beginLoad(PrimitiveType::TRIANGLES);
+    bloomUpRender.setShader(bloomUpShader.get());
+    bloomUpSlotParams = bloomUpShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::BLOOM_UPSAMPLE_FS_PARAMS);
+    if (!bloomUpRender.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
+        return;
+
+    bloomLoaded = true;
+}
+
+void RenderSystem::destroyBloom(){
+    if (bloomLoaded){
+        bloomDownRender.destroy();
+        bloomUpRender.destroy();
+    }
+    if (bloomDownShader){
+        bloomDownShader.reset();
+        ShaderPool::remove(ShaderType::BLOOM_DOWNSAMPLE, 0);
+    }
+    if (bloomUpShader){
+        bloomUpShader.reset();
+        ShaderPool::remove(ShaderType::BLOOM_UPSAMPLE, 0);
+    }
+
+    destroyBloomFramebuffers();
+
+    bloomDownSlotParams = -1;
+    bloomUpSlotParams = -1;
+    bloomLoaded = false;
+}
+
+bool RenderSystem::ensureBloomFramebuffers(unsigned int width, unsigned int height){
+    if (width < 4 || height < 4)
+        return false;
+
+    const ColorFormat format = getSceneColorFormat();
+    if (bloomLevels > 0 && bloomWidth == width && bloomHeight == height && bloomDownFramebuffer[0].getColorFormat() == format)
+        return true;
+
+    destroyBloomFramebuffers();
+
+    // halving down to a level about 8 pixels high keeps the glow the same share of any view
+    int levels = 1;
+    const unsigned int shortSide = std::min(width, height);
+    while (levels < BLOOM_MAX_LEVELS && (shortSide >> (levels + 1)) >= 8)
+        levels++;
+
+    auto createLevel = [&format](Framebuffer& framebuffer, unsigned int levelWidth, unsigned int levelHeight){
+        framebuffer.setColorAttachments(1, &format);
+        framebuffer.setWidth(levelWidth);
+        framebuffer.setHeight(levelHeight);
+        framebuffer.setMinFilter(TextureFilter::LINEAR);
+        framebuffer.setMagFilter(TextureFilter::LINEAR);
+        framebuffer.setWrapU(TextureWrap::CLAMP_TO_EDGE);
+        framebuffer.setWrapV(TextureWrap::CLAMP_TO_EDGE);
+        framebuffer.create();
+        return framebuffer.isCreated();
+    };
+
+    for (int i = 0; i < levels; i++){
+        const unsigned int levelWidth = std::max(1u, width >> (i + 1));
+        const unsigned int levelHeight = std::max(1u, height >> (i + 1));
+        // the way back up has no target at the smallest level
+        if (!createLevel(bloomDownFramebuffer[i], levelWidth, levelHeight) ||
+                (i + 1 < levels && !createLevel(bloomUpFramebuffer[i], levelWidth, levelHeight))){
+            destroyBloomFramebuffers();
+            return false;
+        }
+    }
+
+    bloomLevels = levels;
+    bloomWidth = width;
+    bloomHeight = height;
+
+    return true;
+}
+
+void RenderSystem::destroyBloomFramebuffers(){
+    for (int i = 0; i < BLOOM_MAX_LEVELS; i++){
+        bloomDownFramebuffer[i].destroy();
+        bloomUpFramebuffer[i].destroy();
+    }
+    bloomLevels = 0;
+    bloomWidth = 0;
+    bloomHeight = 0;
+}
+
+void RenderSystem::renderBloom(TextureRender* source, FramebufferRender* destination){
+    const float threshold = std::max(scene->getBloomThreshold(), 0.0f);
+    const float knee = threshold * std::clamp(scene->getBloomKnee(), 0.0f, 1.0f);
+    ShaderData& downData = bloomDownShader.get()->shaderData;
+    ShaderData& upData = bloomUpShader.get()->shaderData;
+    const std::pair<int, int> downSource = downData.getTextureIndex(TextureShaderType::SCENECOLORTEXTURE);
+    const std::pair<int, int> upSource = upData.getTextureIndex(TextureShaderType::SCENECOLORTEXTURE);
+    const std::pair<int, int> upBase = upData.getTextureIndex(TextureShaderType::BLOOMTEXTURE);
+
+    // down the chain, each level half the size of the one before
+    TextureRender* input = source;
+    Vector2 texel(1.0f / (float)bloomWidth, 1.0f / (float)bloomHeight);
+    for (int i = 0; i < bloomLevels; i++){
+        fs_bloom_down.params = Vector4(texel.x, texel.y, i == 0 ? 1.0f : 0.0f, 0.0f);
+        fs_bloom_down.threshold = Vector4(threshold, knee, 0.0f, 0.0f);
+        startFullscreenPass(bloomPassRender, &bloomDownFramebuffer[i].getRender());
+        if (bloomDownRender.beginDraw(PIP_RTT_NOBLEND)){
+            bloomDownRender.addTexture(downSource, ShaderStageType::FRAGMENT, input);
+            bloomDownRender.applyUniformBlock(bloomDownSlotParams, sizeof(fs_bloom_down_t), &fs_bloom_down);
+            bloomDownRender.draw(0, 3, 1);
+        }
+        bloomPassRender.endRenderPass();
+        input = &bloomDownFramebuffer[i].getRender().getColorTexture();
+        texel = Vector2(1.0f / (float)bloomDownFramebuffer[i].getWidth(), 1.0f / (float)bloomDownFramebuffer[i].getHeight());
+    }
+
+    // back up, each level spreading the smaller one over its own
+    const float spread = std::clamp(scene->getBloomRadius(), 0.0f, 1.0f);
+    for (int i = bloomLevels - 2; i >= 0; i--){
+        fs_bloom_up.params = Vector4(texel.x, texel.y, spread, 0.0f);
+        startFullscreenPass(bloomPassRender, &bloomUpFramebuffer[i].getRender());
+        if (bloomUpRender.beginDraw(PIP_RTT_NOBLEND)){
+            bloomUpRender.addTexture(upSource, ShaderStageType::FRAGMENT, input);
+            bloomUpRender.addTexture(upBase, ShaderStageType::FRAGMENT, &bloomDownFramebuffer[i].getRender().getColorTexture());
+            bloomUpRender.applyUniformBlock(bloomUpSlotParams, sizeof(fs_bloom_up_t), &fs_bloom_up);
+            bloomUpRender.draw(0, 3, 1);
+        }
+        bloomPassRender.endRenderPass();
+        input = &bloomUpFramebuffer[i].getRender().getColorTexture();
+        texel = Vector2(1.0f / (float)bloomUpFramebuffer[i].getWidth(), 1.0f / (float)bloomUpFramebuffer[i].getHeight());
+    }
+
+    // the glow over the scene
+    fs_bloom_up.params = Vector4(texel.x, texel.y, std::max(scene->getBloomIntensity(), 0.0f), 1.0f);
+    startFullscreenPass(bloomPassRender, destination);
+    if (bloomUpRender.beginDraw(PIP_RTT_NOBLEND)){
+        bloomUpRender.addTexture(upSource, ShaderStageType::FRAGMENT, input);
+        bloomUpRender.addTexture(upBase, ShaderStageType::FRAGMENT, source);
+        bloomUpRender.applyUniformBlock(bloomUpSlotParams, sizeof(fs_bloom_up_t), &fs_bloom_up);
+        bloomUpRender.draw(0, 3, 1);
+    }
+    bloomPassRender.endRenderPass();
+}
+
+bool RenderSystem::isHDRActive() const{
+    return scene->isHDREnabled() && FramebufferRender::isColorFormatSupported(ColorFormat::RGBA16F);
+}
+
+bool RenderSystem::wantsPostProcess(const CameraComponent& camera) const{
+    return (scene->isBloomEnabled() || needsToneMapping() || !scene->getPostProcessPasses().empty()) &&
+        (Engine::getMainScene() == scene || camera.renderToTexture);
+}
+
+bool RenderSystem::needsToneMapping() const{
+    return isHDRActive() || scene->getExposure() != 1.0f || scene->getToneMapping() != ToneMapping::NONE;
+}
+
+ColorFormat RenderSystem::getSceneColorFormat() const{
+    return isHDRActive() ? ColorFormat::RGBA16F : ColorFormat::RGBA;
+}
+
+void RenderSystem::loadToneMapping(){
+    if (toneMappingLoaded)
+        return;
+
+    // the shader may still be building (async in the editor)
+    toneMappingShader = ShaderPool::get(ShaderType::TONEMAP, 0);
+    if (!toneMappingShader || !toneMappingShader->isCreated())
+        return;
+
+    toneMappingRender.beginLoad(PrimitiveType::TRIANGLES);
+    toneMappingRender.setShader(toneMappingShader.get());
+    toneMappingSlotParams = toneMappingShader.get()->shaderData.getUniformBlockIndex(UniformBlockType::TONEMAP_FS_PARAMS);
+    if (!toneMappingRender.endLoad(PIP_RTT_NOBLEND, false, true, CullingMode::BACK, WindingOrder::CCW))
+        return;
+
+    toneMappingLoaded = true;
+}
+
+void RenderSystem::destroyToneMapping(){
+    if (toneMappingLoaded){
+        toneMappingRender.destroy();
+    }
+    if (toneMappingShader){
+        toneMappingShader.reset();
+        ShaderPool::remove(ShaderType::TONEMAP, 0);
+    }
+
+    toneMappingSlotParams = -1;
+    toneMappingLoaded = false;
+}
+
+void RenderSystem::renderToneMapping(TextureRender* source, FramebufferRender* destination){
+    fs_tone_mapping.params = Vector4(std::max(scene->getExposure(), 0.0f), (float)scene->getToneMapping(), 0.0f, 0.0f);
+
+    startFullscreenPass(postProcessPassRender, destination);
+    if (toneMappingRender.beginDraw(PIP_RTT_NOBLEND)){
+        ShaderData& sd = toneMappingShader.get()->shaderData;
+        toneMappingRender.addTexture(sd.getTextureIndex(TextureShaderType::SCENECOLORTEXTURE), ShaderStageType::FRAGMENT, source);
+        toneMappingRender.applyUniformBlock(toneMappingSlotParams, sizeof(fs_tone_mapping_t), &fs_tone_mapping);
+        toneMappingRender.draw(0, 3, 1);
+    }
+    postProcessPassRender.endRenderPass();
 }
 
 void RenderSystem::presentFramebufferToSwapchain(Framebuffer* source){
@@ -6179,6 +7004,13 @@ void RenderSystem::destroyMesh(Entity entity, MeshComponent& mesh, bool clearAss
     InstancedMeshComponent* instmesh = scene->findComponent<InstancedMeshComponent>(entity);
     TerrainComponent* terrain = scene->findComponent<TerrainComponent>(entity);
     const bool preserveAssets = mesh.needReload && !clearAssets;
+    // a reload keeps its place among the scene readers until it loads again
+    if (!preserveAssets){
+        sceneColorReaders.erase(entity);
+        sceneDepthReaders.erase(entity);
+        mesh.readsSceneColor = false;
+        mesh.readsSceneDepth = false;
+    }
 
     if (!mesh.loaded)
         return;
@@ -6192,7 +7024,7 @@ void RenderSystem::destroyMesh(Entity entity, MeshComponent& mesh, bool clearAss
                 submesh.shader.reset();
                 ShaderPool::remove(ShaderType::MESH, submesh.shaderProperties, submesh.customShaderId);
             }
-            // depth shader may have been loaded for shadows and/or SSAO
+            // depth shader may have been loaded for shadows and/or the depth pre-pass
             if (submesh.depthShader){
                 submesh.depthShader.reset();
                 ShaderPool::remove(ShaderType::DEPTH, submesh.depthShaderProperties, submesh.customDepthShaderId);
@@ -6200,7 +7032,7 @@ void RenderSystem::destroyMesh(Entity entity, MeshComponent& mesh, bool clearAss
             // G-buffer shader may have been loaded for SSR
             if (submesh.gbufferShader){
                 submesh.gbufferShader.reset();
-                ShaderPool::remove(ShaderType::GBUFFER, submesh.gbufferShaderProperties);
+                ShaderPool::remove(ShaderType::GBUFFER, submesh.gbufferShaderProperties, submesh.customGBufferShaderId);
             }
 
             //Destroy texture
@@ -6260,10 +7092,10 @@ void RenderSystem::destroyMesh(Entity entity, MeshComponent& mesh, bool clearAss
         submesh.slotFSLighting = -1;
         submesh.slotFSReflectionProbe = -1;
         submesh.slotVSSprite = -1;
-        submesh.slotVSShadows = -1;
         submesh.slotFSShadows = -1;
-        submesh.slotFSShadowProjection = -1;
-        submesh.slotFSPointShadows = -1;
+        submesh.sizeFSShadows = 0;
+        submesh.slotSceneColor = {-1, -1};
+        submesh.slotSceneDepth = {-1, -1};
         submesh.slotVSSkinning = -1;
         submesh.slotVSMorphTarget = -1;
         submesh.slotVSTerrain = -1;
@@ -6271,22 +7103,28 @@ void RenderSystem::destroyMesh(Entity entity, MeshComponent& mesh, bool clearAss
 
         submesh.slotVSDepthParams = -1;
         submesh.slotVSDepthFade = -1;
+        submesh.slotVSDepthSprite = -1;
         submesh.slotFSDepthMaterial = -1;
+        submesh.sizeFSDepthMaterial = 0;
         submesh.slotVSDepthSkinning = -1;
         submesh.slotVSDepthMorphTarget = -1;
         submesh.slotVSDepthTerrain = -1;
 
         submesh.slotVSGBufferParams = -1;
+        submesh.sizeVSGBufferParams = 0;
         submesh.slotFSGBufferMaterial = -1;
+        submesh.slotVSGBufferSprite = -1;
         submesh.slotVSGBufferSkinning = -1;
         submesh.slotVSGBufferMorphTarget = -1;
         submesh.slotVSGBufferTerrain = -1;
         submesh.slotFSGBufferTerrainLayers = -1;
 
-        submesh.customVSParams.clear();
-        submesh.customFSParams.clear();
-        submesh.customVSDepthParams.clear();
-        submesh.customFSDepthParams.clear();
+        submesh.paramsVS.clear();
+        submesh.paramsFS.clear();
+        submesh.depthParamsVS.clear();
+        submesh.depthParamsFS.clear();
+        submesh.gbufferParamsVS.clear();
+        submesh.gbufferParamsFS.clear();
     }
 
     //Destroy buffer
@@ -6329,6 +7167,11 @@ void RenderSystem::prepareMeshForDataReload(Entity entity, MeshComponent& mesh){
     destroyMesh(entity, mesh, true);
 }
 
+uint32_t RenderSystem::getUIShaderProperties(bool hasTexture, bool isText){
+    // a text samples its font atlas, without vertex colors
+    return ShaderPool::getUIProperties(hasTexture && !isText, hasTexture && isText, false, !(hasTexture && isText));
+}
+
 bool RenderSystem::loadUI(Entity entity, UIComponent& ui, uint16_t pipelines, bool isText){
 
     if (!Engine::isViewLoaded()) 
@@ -6340,45 +7183,31 @@ bool RenderSystem::loadUI(Entity entity, UIComponent& ui, uint16_t pipelines, bo
 
     render.beginLoad(ui.primitiveType);
 
-    bool hasUITexture = !ui.texture.empty();
-
-    bool p_hasTexture = false;
-    bool p_vertexColorVec4 = true;
-    bool p_hasFontAtlasTexture = false;
-    if (hasUITexture){
-        if (isText){
-            p_vertexColorVec4 = false;
-            p_hasFontAtlasTexture = true;
-        }else{
-            p_hasTexture = true;
-        }
-    }
-
-    ui.shaderProperties = ShaderPool::getUIProperties(p_hasTexture, p_hasFontAtlasTexture, false, p_vertexColorVec4);
-    const std::string& uiShaderSrc = ui.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::UI) : ui.customShader;
+    ui.shaderProperties = getUIShaderProperties(!ui.texture.empty(), isText);
+    const std::string& uiShaderSrc = ui.shader.empty() ? scene->getDefaultCustomShader(ShaderType::UI) : ui.shader;
     ui.customShaderId = ShaderPool::registerCustomShader(uiShaderSrc);
-    ui.shader = ShaderPool::get(ShaderType::UI, ui.shaderProperties, ui.customShaderId);
-    if (!ui.shader->isCreated()){
+    ui.shaderRender = ShaderPool::get(ShaderType::UI, ui.shaderProperties, ui.customShaderId);
+    if (!ui.shaderRender->isCreated()){
         // A custom shader that failed to compile falls back to the built-in shader (so the
         // object stays visible and loading finishes); retried after its source changes.
         if (ui.customShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::UI, ui.shaderProperties, ui.customShaderId)){
             Log::error("Custom shader '%s' failed to compile; using the built-in shader", uiShaderSrc.c_str());
             ui.customShaderId = 0;
-            ui.shader = ShaderPool::get(ShaderType::UI, ui.shaderProperties, 0);
+            ui.shaderRender = ShaderPool::get(ShaderType::UI, ui.shaderProperties, 0);
         }
-        if (!ui.shader->isCreated())
+        if (!ui.shaderRender->isCreated())
             return false;
     }
-    render.setShader(ui.shader.get());
-    ShaderData& shaderData = ui.shader.get()->shaderData;
+    render.setShader(ui.shaderRender.get());
+    ShaderData& shaderData = ui.shaderRender.get()->shaderData;
 
     ui.slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::UI_VS_PARAMS);
     ui.slotFSParams = shaderData.getUniformBlockIndex(UniformBlockType::UI_FS_PARAMS);
-    ui.customVSParams.resolve(shaderData, "u_vs_customParams");
-    ui.customFSParams.resolve(shaderData, "u_fs_customParams");
-    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::UI, ui.customShader);
-    ui.customVSParams.writeValues(ui.shaderUniforms, inheritedUniforms);
-    ui.customFSParams.writeValues(ui.shaderUniforms, inheritedUniforms);
+    ui.paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    ui.paramsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::UI, ui.shader);
+    ui.paramsVS.writeObject(ui.shaderUniforms, inheritedUniforms);
+    ui.paramsFS.writeObject(ui.shaderUniforms, inheritedUniforms);
     ui.needUpdateShaderUniforms = false;
 
     size_t bufferSize;
@@ -6425,7 +7254,10 @@ bool RenderSystem::loadUI(Entity entity, UIComponent& ui, uint16_t pipelines, bo
         }
         render.addTexture(shaderData.getTextureIndex(TextureShaderType::UI), ShaderStageType::FRAGMENT, textureRender);
     }
-    
+    if (!loadShaderTextures(ui.shaderTextures, shaderData, render)){
+        return false;
+    }
+
     ui.needUpdateTexture = false;
 
     if (!render.endLoad(pipelines, false, true, CullingMode::BACK, WindingOrder::CCW)){
@@ -6444,11 +7276,11 @@ bool RenderSystem::drawUI(UIComponent& ui, Transform& transform, PipelineType pi
     flushSpriteBatch();
     if (ui.loaded && ui.buffer.getSize() > 0){
 
-        if (ui.needUpdateTexture || ui.texture.isFramebufferOutdated()){
-            ShaderData& shaderData = ui.shader.get()->shaderData;
+        if (ui.needUpdateTexture || ui.texture.isFramebufferOutdated() || ShaderTextures::isFramebufferOutdated(ui.shaderTextures)){
+            ShaderData& shaderData = ui.shaderRender.get()->shaderData;
             ui.texture.setAlphaBorderAuto(true);
             if (TextureRender* textureRender = ui.texture.getRender(&emptyWhite))
-                if (textureRender->isCreated()){
+                if (textureRender->isCreated() && loadShaderTextures(ui.shaderTextures, shaderData, ui.render)){
                     ui.render.addTexture(shaderData.getTextureIndex(TextureShaderType::UI), ShaderStageType::FRAGMENT, textureRender);
                     ui.needUpdateTexture = false;
                 }
@@ -6479,7 +7311,7 @@ bool RenderSystem::drawUI(UIComponent& ui, Transform& transform, PipelineType pi
         render.applyUniformBlock(ui.slotVSParams, sizeof(float) * 16, &transform.modelViewProjectionMatrix);
         //Color
         render.applyUniformBlock(ui.slotFSParams, sizeof(float) * 4, &ui.color);
-        applyCustomUniforms(render, ui, scene, ShaderType::UI, frameTime, passResolution);
+        applyParameters(render, ui, scene, ShaderType::UI, transform.modelMatrix, effectView, passResolution);
         render.draw(0, ui.vertexCount, 1);
 
     }
@@ -6495,8 +7327,8 @@ void RenderSystem::destroyUI(Entity entity, UIComponent& ui){
 
     if (!ui.needReload){
         //Destroy shader
-        if (ui.shader){
-            ui.shader.reset();
+        if (ui.shaderRender){
+            ui.shaderRender.reset();
             ShaderPool::remove(ShaderType::UI, ui.shaderProperties, ui.customShaderId);
         }
 
@@ -6522,10 +7354,15 @@ void RenderSystem::destroyUI(Entity entity, UIComponent& ui){
     //Shaders uniforms
     ui.slotVSParams = -1;
     ui.slotFSParams = -1;
-    ui.customVSParams.clear();
-    ui.customFSParams.clear();
+    ui.paramsVS.clear();
+    ui.paramsFS.clear();
 
     SystemRender::addQueueCommand(&changeDestroy, new check_load_t{scene, entity});
+}
+
+uint32_t RenderSystem::getPointsShaderProperties(const PointsComponent& points){
+    const bool hasTexture = !points.texture.empty();
+    return ShaderPool::getPointsProperties(hasTexture, false, true, hasTexture && points.hasTextureRect);
 }
 
 bool RenderSystem::loadPoints(Entity entity, PointsComponent& points, uint16_t pipelines){
@@ -6539,41 +7376,30 @@ bool RenderSystem::loadPoints(Entity entity, PointsComponent& points, uint16_t p
 
     render.beginLoad(PrimitiveType::POINTS);
 
-    bool hasPointsTexture = !points.texture.empty();
-
-    bool p_hasTexture = false;
-    bool p_hasTextureRect = false;
-    if (hasPointsTexture){
-        p_hasTexture = true;
-        if (points.hasTextureRect){
-            p_hasTextureRect = true;
-        }
-    }
-
-    points.shaderProperties = ShaderPool::getPointsProperties(p_hasTexture, false, true, p_hasTextureRect);
-    const std::string& pointsShaderSrc = points.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::POINTS) : points.customShader;
+    points.shaderProperties = getPointsShaderProperties(points);
+    const std::string& pointsShaderSrc = points.shader.empty() ? scene->getDefaultCustomShader(ShaderType::POINTS) : points.shader;
     points.customShaderId = ShaderPool::registerCustomShader(pointsShaderSrc);
-    points.shader = ShaderPool::get(ShaderType::POINTS, points.shaderProperties, points.customShaderId);
-    if (!points.shader->isCreated()){
+    points.shaderRender = ShaderPool::get(ShaderType::POINTS, points.shaderProperties, points.customShaderId);
+    if (!points.shaderRender->isCreated()){
         // A custom shader that failed to compile falls back to the built-in shader (so the
         // object stays visible and loading finishes); retried after its source changes.
         if (points.customShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::POINTS, points.shaderProperties, points.customShaderId)){
             Log::error("Custom shader '%s' failed to compile; using the built-in shader", pointsShaderSrc.c_str());
             points.customShaderId = 0;
-            points.shader = ShaderPool::get(ShaderType::POINTS, points.shaderProperties, 0);
+            points.shaderRender = ShaderPool::get(ShaderType::POINTS, points.shaderProperties, 0);
         }
-        if (!points.shader->isCreated())
+        if (!points.shaderRender->isCreated())
             return false;
     }
-    render.setShader(points.shader.get());
-    ShaderData& shaderData = points.shader.get()->shaderData;
+    render.setShader(points.shaderRender.get());
+    ShaderData& shaderData = points.shaderRender.get()->shaderData;
 
     points.slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::POINTS_VS_PARAMS);
-    points.customVSParams.resolve(shaderData, "u_vs_customParams");
-    points.customFSParams.resolve(shaderData, "u_fs_customParams");
-    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::POINTS, points.customShader);
-    points.customVSParams.writeValues(points.shaderUniforms, inheritedUniforms);
-    points.customFSParams.writeValues(points.shaderUniforms, inheritedUniforms);
+    points.paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    points.paramsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::POINTS, points.shader);
+    points.paramsVS.writeObject(points.shaderUniforms, inheritedUniforms);
+    points.paramsFS.writeObject(points.shaderUniforms, inheritedUniforms);
     points.needUpdateShaderUniforms = false;
 
     points.buffer.clear();
@@ -6603,6 +7429,9 @@ bool RenderSystem::loadPoints(Entity entity, PointsComponent& points, uint16_t p
             return false;
         }
         render.addTexture(shaderData.getTextureIndex(TextureShaderType::POINTS), ShaderStageType::FRAGMENT, textureRender);
+    }
+    if (!loadShaderTextures(points.shaderTextures, shaderData, render)){
+        return false;
     }
 
     points.needUpdateTexture = false;
@@ -6640,29 +7469,29 @@ bool RenderSystem::loadLines(Entity entity, LinesComponent& lines, uint16_t pipe
     render.beginLoad(PrimitiveType::LINES);
 
     lines.shaderProperties = ShaderPool::getLinesProperties(false, true);
-    const std::string& linesShaderSrc = lines.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::LINES) : lines.customShader;
+    const std::string& linesShaderSrc = lines.shader.empty() ? scene->getDefaultCustomShader(ShaderType::LINES) : lines.shader;
     lines.customShaderId = ShaderPool::registerCustomShader(linesShaderSrc);
-    lines.shader = ShaderPool::get(ShaderType::LINES, lines.shaderProperties, lines.customShaderId);
-    if (!lines.shader->isCreated()){
+    lines.shaderRender = ShaderPool::get(ShaderType::LINES, lines.shaderProperties, lines.customShaderId);
+    if (!lines.shaderRender->isCreated()){
         // A custom shader that failed to compile falls back to the built-in shader (so the
         // object stays visible and loading finishes); retried after its source changes.
         if (lines.customShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::LINES, lines.shaderProperties, lines.customShaderId)){
             Log::error("Custom shader '%s' failed to compile; using the built-in shader", linesShaderSrc.c_str());
             lines.customShaderId = 0;
-            lines.shader = ShaderPool::get(ShaderType::LINES, lines.shaderProperties, 0);
+            lines.shaderRender = ShaderPool::get(ShaderType::LINES, lines.shaderProperties, 0);
         }
-        if (!lines.shader->isCreated())
+        if (!lines.shaderRender->isCreated())
             return false;
     }
-    render.setShader(lines.shader.get());
-    ShaderData& shaderData = lines.shader.get()->shaderData;
+    render.setShader(lines.shaderRender.get());
+    ShaderData& shaderData = lines.shaderRender.get()->shaderData;
 
     lines.slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::LINES_VS_PARAMS);
-    lines.customVSParams.resolve(shaderData, "u_vs_customParams");
-    lines.customFSParams.resolve(shaderData, "u_fs_customParams");
-    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::LINES, lines.customShader);
-    lines.customVSParams.writeValues(lines.shaderUniforms, inheritedUniforms);
-    lines.customFSParams.writeValues(lines.shaderUniforms, inheritedUniforms);
+    lines.paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    lines.paramsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::LINES, lines.shader);
+    lines.paramsVS.writeObject(lines.shaderUniforms, inheritedUniforms);
+    lines.paramsFS.writeObject(lines.shaderUniforms, inheritedUniforms);
     lines.needUpdateShaderUniforms = false;
 
     lines.buffer.clear();
@@ -6687,6 +7516,10 @@ bool RenderSystem::loadLines(Entity entity, LinesComponent& lines, uint16_t pipe
     // buffer is dynamic
     lines.needUpdateBuffer = true;
 
+    if (!loadShaderTextures(lines.shaderTextures, shaderData, render)){
+        return false;
+    }
+
     if (!render.endLoad(pipelines, false, true, CullingMode::BACK, WindingOrder::CCW)){
         return false;
     }
@@ -6704,7 +7537,7 @@ float RenderSystem::getPointsViewportHeight(const CameraComponent& camera) const
     }
     if (isFixedResolutionActive()){
         // the main color pass renders into the fixed-resolution target
-        return (float)scene->getFixedResolutionHeight();
+        return (float)fixedResHeight;
     }
     if (Framebuffer* engineFb = Engine::getFramebuffer()){
         if (engineFb->isCreated()){
@@ -6749,11 +7582,11 @@ bool RenderSystem::drawPoints(PointsComponent& points, Transform& transform, Cam
     flushSpriteBatch();
     if (points.loaded && points.numVisible > 0){
 
-        if (points.needUpdateTexture || points.texture.isFramebufferOutdated()){
-            ShaderData& shaderData = points.shader.get()->shaderData;
+        if (points.needUpdateTexture || points.texture.isFramebufferOutdated() || ShaderTextures::isFramebufferOutdated(points.shaderTextures)){
+            ShaderData& shaderData = points.shaderRender.get()->shaderData;
             points.texture.setAlphaBorderAuto(true);
             if (TextureRender* textureRender = points.texture.getRender(&emptyWhite)){
-                if (textureRender->isCreated()){
+                if (textureRender->isCreated() && loadShaderTextures(points.shaderTextures, shaderData, points.render)){
                     points.render.addTexture(shaderData.getTextureIndex(TextureShaderType::POINTS), ShaderStageType::FRAGMENT, textureRender);
                     points.needUpdateTexture = false;
                 }
@@ -6780,7 +7613,7 @@ bool RenderSystem::drawPoints(PointsComponent& points, Transform& transform, Cam
         vsParams.mvpMatrix = transform.modelViewProjectionMatrix;
         vsParams.pointScale = computePointsScale(camera, getPointsViewportHeight(camera));
         render.applyUniformBlock(points.slotVSParams, sizeof(vs_points_params_t), &vsParams);
-        applyCustomUniforms(render, points, scene, ShaderType::POINTS, frameTime, passResolution);
+        applyParameters(render, points, scene, ShaderType::POINTS, transform.modelMatrix, effectView, passResolution);
         render.draw(0, points.numVisible, 1);
     }
 
@@ -6793,8 +7626,8 @@ void RenderSystem::destroyPoints(Entity entity, PointsComponent& points){
 
     if (!points.needReload){
         //Destroy shader
-        if (points.shader){
-            points.shader.reset();
+        if (points.shaderRender){
+            points.shaderRender.reset();
             ShaderPool::remove(ShaderType::POINTS, points.shaderProperties, points.customShaderId);
         }
 
@@ -6813,8 +7646,8 @@ void RenderSystem::destroyPoints(Entity entity, PointsComponent& points){
 
     //Shaders uniforms
     points.slotVSParams = -1;
-    points.customVSParams.clear();
-    points.customFSParams.clear();
+    points.paramsVS.clear();
+    points.paramsFS.clear();
 
     SystemRender::addQueueCommand(&changeDestroy, new check_load_t{scene, entity});
 }
@@ -6831,6 +7664,10 @@ bool RenderSystem::drawLines(LinesComponent& lines, Transform& transform, Transf
             lines.needUpdateBuffer = false;
         }
 
+        if (ShaderTextures::isFramebufferOutdated(lines.shaderTextures) &&
+                !loadShaderTextures(lines.shaderTextures, lines.shaderRender.get()->shaderData, lines.render))
+            return true;
+
         ObjectRender& render = lines.render;
 
         if (!render.beginDraw(pipType)){
@@ -6838,7 +7675,7 @@ bool RenderSystem::drawLines(LinesComponent& lines, Transform& transform, Transf
             return false;
         }
         render.applyUniformBlock(lines.slotVSParams, sizeof(float) * 16, &transform.modelViewProjectionMatrix);
-        applyCustomUniforms(render, lines, scene, ShaderType::LINES, frameTime, passResolution);
+        applyParameters(render, lines, scene, ShaderType::LINES, transform.modelMatrix, effectView, passResolution);
         render.draw(0, linesSize * 2, 1);
     }
 
@@ -6851,8 +7688,8 @@ void RenderSystem::destroyLines(Entity entity, LinesComponent& lines){
 
     if (!lines.needReload){
         //Destroy shader
-        if (lines.shader){
-            lines.shader.reset();
+        if (lines.shaderRender){
+            lines.shaderRender.reset();
             ShaderPool::remove(ShaderType::LINES, lines.shaderProperties, lines.customShaderId);
         }
     }
@@ -6868,8 +7705,8 @@ void RenderSystem::destroyLines(Entity entity, LinesComponent& lines){
 
     //Shaders uniforms
     lines.slotVSParams = -1;
-    lines.customVSParams.clear();
-    lines.customFSParams.clear();
+    lines.paramsVS.clear();
+    lines.paramsFS.clear();
 
     SystemRender::addQueueCommand(&changeDestroy, new check_load_t{scene, entity});
 }
@@ -6929,30 +7766,30 @@ bool RenderSystem::loadSky(Entity entity, SkyComponent& sky, uint16_t pipelines)
 
     render->beginLoad(PrimitiveType::TRIANGLES);
 
-    const std::string& skyShaderSrc = sky.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::SKYBOX) : sky.customShader;
+    const std::string& skyShaderSrc = sky.shader.empty() ? scene->getDefaultCustomShader(ShaderType::SKYBOX) : sky.shader;
     sky.customShaderId = ShaderPool::registerCustomShader(skyShaderSrc);
-    sky.shader = ShaderPool::get(ShaderType::SKYBOX, 0, sky.customShaderId);
-    if (!sky.shader->isCreated()){
+    sky.shaderRender = ShaderPool::get(ShaderType::SKYBOX, 0, sky.customShaderId);
+    if (!sky.shaderRender->isCreated()){
         // A custom shader that failed to compile falls back to the built-in shader (so the
         // object stays visible and loading finishes); retried after its source changes.
         if (sky.customShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::SKYBOX, 0, sky.customShaderId)){
             Log::error("Custom shader '%s' failed to compile; using the built-in shader", skyShaderSrc.c_str());
             sky.customShaderId = 0;
-            sky.shader = ShaderPool::get(ShaderType::SKYBOX, 0, 0);
+            sky.shaderRender = ShaderPool::get(ShaderType::SKYBOX, 0, 0);
         }
-        if (!sky.shader->isCreated())
+        if (!sky.shaderRender->isCreated())
             return false;
     }
-    render->setShader(sky.shader.get());
-    ShaderData& shaderData = sky.shader.get()->shaderData;
+    render->setShader(sky.shaderRender.get());
+    ShaderData& shaderData = sky.shaderRender.get()->shaderData;
 
     sky.slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::SKY_VS_PARAMS);
     sky.slotFSParams = shaderData.getUniformBlockIndex(UniformBlockType::SKY_FS_PARAMS);
-    sky.customVSParams.resolve(shaderData, "u_vs_customParams");
-    sky.customFSParams.resolve(shaderData, "u_fs_customParams");
-    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::SKYBOX, sky.customShader);
-    sky.customVSParams.writeValues(sky.shaderUniforms, inheritedUniforms);
-    sky.customFSParams.writeValues(sky.shaderUniforms, inheritedUniforms);
+    sky.paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    sky.paramsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::SKYBOX, sky.shader);
+    sky.paramsVS.writeObject(sky.shaderUniforms, inheritedUniforms);
+    sky.paramsFS.writeObject(sky.shaderUniforms, inheritedUniforms);
     sky.needUpdateShaderUniforms = false;
 
     if (TextureRender* textureRender = sky.texture.getRender(&emptyCubeWhite)){
@@ -6961,6 +7798,9 @@ bool RenderSystem::loadSky(Entity entity, SkyComponent& sky, uint16_t pipelines)
         }
         render->addTexture(shaderData.getTextureIndex(TextureShaderType::SKYCUBE), ShaderStageType::FRAGMENT, textureRender);
     } else {
+        return false;
+    }
+    if (!loadShaderTextures(sky.shaderTextures, shaderData, *render)){
         return false;
     }
 
@@ -6974,12 +7814,17 @@ bool RenderSystem::loadSky(Entity entity, SkyComponent& sky, uint16_t pipelines)
         }
     }
 
-    if (!render->endLoad(pipelines, true, true, CullingMode::BACK, WindingOrder::CCW)){
+    // a shader file's sky also draws into its capture
+    const uint16_t skyPipelines = isSkyCaptured(sky) ? (uint16_t)(pipelines | PIP_RTT_INVERT) : pipelines;
+    if (!render->endLoad(skyPipelines, true, true, CullingMode::BACK, WindingOrder::CCW)){
         return false;
     }
 
     sky.needReload = false;
     sky.loadCalled = true;
+    if (isSkyCaptured(sky)){
+        sky.needUpdateEnvironment = true;
+    }
     SystemRender::addQueueCommand(&changeLoaded, new check_load_t{scene, entity});
 
     return true;
@@ -6988,10 +7833,10 @@ bool RenderSystem::loadSky(Entity entity, SkyComponent& sky, uint16_t pipelines)
 bool RenderSystem::drawSky(SkyComponent& sky, PipelineType pipType){
     if (sky.loaded){
 
-        if (sky.needUpdateTexture || sky.texture.isFramebufferOutdated()){
-            ShaderData& shaderData = sky.shader.get()->shaderData;
+        if (sky.needUpdateTexture || sky.texture.isFramebufferOutdated() || ShaderTextures::isFramebufferOutdated(sky.shaderTextures)){
+            ShaderData& shaderData = sky.shaderRender.get()->shaderData;
             if (TextureRender* textureRender = sky.texture.getRender(&emptyCubeWhite)){
-                if (textureRender->isCreated()){
+                if (textureRender->isCreated() && loadShaderTextures(sky.shaderTextures, shaderData, sky.render)){
                     sky.render.addTexture(shaderData.getTextureIndex(TextureShaderType::SKYCUBE), ShaderStageType::FRAGMENT, textureRender);
                     sky.needUpdateTexture = false;
                 }
@@ -7002,14 +7847,18 @@ bool RenderSystem::drawSky(SkyComponent& sky, PipelineType pipType){
         }
 
         ObjectRender& render = sky.render;
+        // its hooks read the last capture back, but never the one being drawn
+        const bool readable = effectView.pass != ShaderPass::SKY_CAPTURE && skyCaptureFramebuffer.isCreated();
+        TextureRender* capture = readable ? &skyCaptureFramebuffer.getColorTexture() : &emptyCubeBlack;
+        render.addTexture(sky.shaderRender->shaderData.getTextureIndex(TextureShaderType::SKYCAPTURE), ShaderStageType::FRAGMENT, capture);
 
         if (!render.beginDraw(pipType)){
             sky.needReload = true;
             return false;
         }
         render.applyUniformBlock(sky.slotVSParams, sizeof(float) * 16, &sky.skyViewProjectionMatrix);
-        render.applyUniformBlock(sky.slotFSParams, sizeof(float) * 4, &sky.color);
-        applyCustomUniforms(render, sky, scene, ShaderType::SKYBOX, frameTime, passResolution);
+        render.applyUniformBlock(sky.slotFSParams, sizeof(fs_sky_t), &fs_sky);
+        applyParameters(render, sky, scene, ShaderType::SKYBOX, Matrix4(), effectView, passResolution);
         render.draw(0, 36, 1);
     }
 
@@ -7022,8 +7871,8 @@ void RenderSystem::destroySky(Entity entity, SkyComponent& sky){
 
     if (!sky.needReload){
         //Destroy shader
-        if (sky.shader){
-            sky.shader.reset();
+        if (sky.shaderRender){
+            sky.shaderRender.reset();
             ShaderPool::remove(ShaderType::SKYBOX, 0, sky.customShaderId);
         }
 
@@ -7032,6 +7881,7 @@ void RenderSystem::destroySky(Entity entity, SkyComponent& sky){
 
         //Release IBL environment maps (pooled maps are kept for reuse)
         releaseSkyEnvironment(sky);
+        destroySkyCapture();
         sky.needUpdateEnvironment = true;
     }
 
@@ -7047,14 +7897,15 @@ void RenderSystem::destroySky(Entity entity, SkyComponent& sky){
     //Shaders uniforms
     sky.slotVSParams = -1;
     sky.slotFSParams = -1;
-    sky.customVSParams.clear();
-    sky.customFSParams.clear();
+    sky.paramsVS.clear();
+    sky.paramsFS.clear();
 
     SystemRender::addQueueCommand(&changeDestroy, new check_load_t{scene, entity});
 }
 
 namespace {
     constexpr float WATER_TWO_PI = 6.2831853f;
+    constexpr float WATER_CREST_REPEAT = 468.0f; // wavelengths, CREST_REPEAT of water.frag
 
     struct WaterWave{
         Vector2 direction; // on world XZ
@@ -7146,7 +7997,7 @@ namespace {
     }
 
     unsigned char toUnorm8(float value){
-        return (unsigned char)std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f);
+        return (unsigned char)(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
     }
 
     // The hull from above: its bottom and top over each texel and how far the texel is outside
@@ -7560,22 +8411,22 @@ bool RenderSystem::loadWater(Entity entity, WaterComponent& water, uint16_t pipe
 
     const bool receiveShadows = hasLights && hasShadows && water.receiveShadows;
     water.shaderProperties = ShaderPool::getWaterProperties(hasFog, water.depthEffects, water.planarReflection, receiveShadows, water.refraction);
-    const std::string& waterShaderSrc = water.customShader.empty() ? scene->getDefaultCustomShader(ShaderType::WATER) : water.customShader;
+    const std::string& waterShaderSrc = water.shader.empty() ? scene->getDefaultCustomShader(ShaderType::WATER) : water.shader;
     water.customShaderId = ShaderPool::registerCustomShader(waterShaderSrc);
-    water.shader = ShaderPool::get(ShaderType::WATER, water.shaderProperties, water.customShaderId);
-    if (!water.shader->isCreated()){
+    water.shaderRender = ShaderPool::get(ShaderType::WATER, water.shaderProperties, water.customShaderId);
+    if (!water.shaderRender->isCreated()){
         // A custom shader that failed to compile falls back to the built-in shader (so the
         // object stays visible and loading finishes); retried after its source changes.
         if (water.customShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::WATER, water.shaderProperties, water.customShaderId)){
             Log::error("Custom shader '%s' failed to compile; using the built-in shader", waterShaderSrc.c_str());
             water.customShaderId = 0;
-            water.shader = ShaderPool::get(ShaderType::WATER, water.shaderProperties, 0);
+            water.shaderRender = ShaderPool::get(ShaderType::WATER, water.shaderProperties, 0);
         }
-        if (!water.shader->isCreated())
+        if (!water.shaderRender->isCreated())
             return false;
     }
-    render.setShader(water.shader.get());
-    ShaderData& shaderData = water.shader.get()->shaderData;
+    render.setShader(water.shaderRender.get());
+    ShaderData& shaderData = water.shaderRender.get()->shaderData;
 
     // built-in ripples as fallback, recreated after a view loss clears the pools
     if (!water.defaultNormalMap || !water.defaultNormalMap->isCreated()){
@@ -7585,30 +8436,22 @@ bool RenderSystem::loadWater(Entity entity, WaterComponent& water, uint16_t pipe
     if (!normalRender || !normalRender->isCreated())
         return false;
     render.addTexture(shaderData.getTextureIndex(TextureShaderType::WATERNORMAL), ShaderStageType::FRAGMENT, normalRender);
+    if (!loadShaderTextures(water.shaderTextures, shaderData, render))
+        return false;
     water.needUpdateTexture = false;
 
     water.slotVSParams = shaderData.getUniformBlockIndex(UniformBlockType::WATER_VS_PARAMS);
     water.slotFSParams = shaderData.getUniformBlockIndex(UniformBlockType::WATER_FS_PARAMS);
-    // fields are only appended, so a fork of an older version gets the ones it knows
-    unsigned int fsParamsSize = 0;
-    shaderData.getUniformBlockMembers("u_fs_waterParams", fsParamsSize);
-    water.fsParamsSize = std::min(fsParamsSize, (unsigned int)sizeof(fs_water_t));
-    if (water.customShaderId != 0 && fsParamsSize < sizeof(fs_water_t)){
-        Log::warn("Custom shader '%s' is a fork of an older water shader; fork it again for the newer effects", waterShaderSrc.c_str());
-    }
     water.slotFSLighting = shaderData.getUniformBlockIndex(UniformBlockType::FS_LIGHTING);
     water.slotFSFog = hasFog ? shaderData.getUniformBlockIndex(UniformBlockType::FS_FOG) : -1;
     if (receiveShadows){
-        water.slotVSShadows = shaderData.getUniformBlockIndex(UniformBlockType::VS_SHADOWS);
         water.slotFSShadows = shaderData.getUniformBlockIndex(UniformBlockType::FS_SHADOWS);
-        water.slotFSShadowProjection = shaderData.getUniformBlockIndex(UniformBlockType::FS_SHADOW_PROJECTION);
-        water.slotFSPointShadows = shaderData.getUniformBlockIndex(UniformBlockType::FS_POINT_SHADOWS);
     }
-    water.customVSParams.resolve(shaderData, "u_vs_customParams");
-    water.customFSParams.resolve(shaderData, "u_fs_customParams");
-    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::WATER, water.customShader);
-    water.customVSParams.writeValues(water.shaderUniforms, inheritedUniforms);
-    water.customFSParams.writeValues(water.shaderUniforms, inheritedUniforms);
+    water.paramsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    water.paramsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inheritedUniforms = scene->getInheritedShaderUniforms(ShaderType::WATER, water.shader);
+    water.paramsVS.writeObject(water.shaderUniforms, inheritedUniforms);
+    water.paramsFS.writeObject(water.shaderUniforms, inheritedUniforms);
     water.needUpdateShaderUniforms = false;
 
     // grid on local XZ, kept by reloads that only change the shader
@@ -7691,6 +8534,9 @@ void RenderSystem::advanceWater(WaterComponent& water, float seconds){
     for (int i = 0; i < WATER_WAVE_COUNT; i++){
         water.wavePhase[i] = std::fmod(water.wavePhase[i] + getWaterWaveFrequency(water, waves[i]) * seconds, WATER_TWO_PI);
     }
+    // whitecaps run with the longest wave, wrapped where their pattern repeats
+    const float crestSpeed = getWaterWaveFrequency(water, waves[0]) / WATER_TWO_PI;
+    water.crestTravel = std::fmod(water.crestTravel + crestSpeed * seconds, WATER_CREST_REPEAT);
 
     // the two ripple layers drift apart, in normal map tiles
     const float travel = water.rippleSpeed * seconds / std::max(water.normalScale, 0.01f);
@@ -7719,7 +8565,7 @@ void RenderSystem::advanceWaters(){
 
 void RenderSystem::updateWater(Entity entity, WaterComponent& water, Transform& transform, uint16_t pipelines, double dt){
     // applied by advanceWaters()
-    if (!waterPaused)
+    if (!animationPaused)
         water.pendingTime += (float)dt;
 
     // the variant follows the scene fog and shadows, and the water switches
@@ -7762,11 +8608,11 @@ bool RenderSystem::drawWater(Entity entity, WaterComponent& water, Transform& tr
         return false;
 
     ObjectRender& render = water.render;
-    ShaderData& shaderData = water.shader.get()->shaderData;
+    ShaderData& shaderData = water.shaderRender.get()->shaderData;
 
-    if (water.needUpdateTexture || water.normalTexture.isFramebufferOutdated()){
+    if (water.needUpdateTexture || water.normalTexture.isFramebufferOutdated() || ShaderTextures::isFramebufferOutdated(water.shaderTextures)){
         TextureRender* normalRender = water.normalTexture.getRender(water.defaultNormalMap.get());
-        if (normalRender && normalRender->isCreated()){
+        if (normalRender && normalRender->isCreated() && loadShaderTextures(water.shaderTextures, shaderData, render)){
             render.addTexture(shaderData.getTextureIndex(TextureShaderType::WATERNORMAL), ShaderStageType::FRAGMENT, normalRender);
             water.needUpdateTexture = false;
         }
@@ -7788,7 +8634,12 @@ bool RenderSystem::drawWater(Entity entity, WaterComponent& water, Transform& tr
     auto skys = scene->getComponentArray<SkyComponent>();
     if (skys->size() > 0){
         SkyComponent& sky = skys->getComponentFromIndex(0);
-        if (sky.loaded){
+        if (isSkyCaptured(sky)){
+            // as the shader draws it
+            if (skyCaptureFramebuffer.isCreated()){
+                skyTexture = &skyCaptureFramebuffer.getColorTexture();
+            }
+        }else if (sky.loaded){
             TextureRender* texture = sky.texture.getRender(&emptyCubeWhite);
             if (texture && texture->isCreated()){
                 skyTexture = texture;
@@ -7798,8 +8649,7 @@ bool RenderSystem::drawWater(Entity entity, WaterComponent& water, Transform& tr
             irradiance = sky.irradianceMap.get();
             iblAmbient = true;
         }
-        Vector3 linColor = Color::sRGBToLinear(Vector3(sky.color.x, sky.color.y, sky.color.z));
-        envColor = Vector4(linColor.x, linColor.y, linColor.z, Angle::defaultToRad(sky.rotation));
+        envColor = getSkyEnvironment(sky);
     }else{
         // no sky, reflects the background color
         Vector4 background = scene->getBackgroundColor();
@@ -7868,7 +8718,7 @@ bool RenderSystem::drawWater(Entity entity, WaterComponent& water, Transform& tr
     fsParams.refraction = Vector4(water.refractionDistortion, (water.refraction && currentSceneCopy) ? 1.0f : 0.0f, 0.0f, 0.0f);
     fsParams.refractionRect = currentSceneCopyRect;
     fsParams.caustics = Vector4(std::max(water.caustics, 0.0f), 1.0f / std::max(water.causticsScale, 0.01f), 0.0f, 0.0f);
-    fsParams.waveScale = Vector4(std::max(water.waveLength, 0.01f), 0.0f, 0.0f, 0.0f);
+    fsParams.waveScale = Vector4(std::max(water.waveLength, 0.01f), waves[0].direction.x, waves[0].direction.y, water.crestTravel);
     setWaterExclusionParams(water, camTransform.worldPosition, fsParams);
     if (wake){
         const float texel = water.wakeTexelSize;
@@ -7878,18 +8728,15 @@ bool RenderSystem::drawWater(Entity entity, WaterComponent& water, Transform& tr
     }
 
     render.applyUniformBlock(water.slotVSParams, sizeof(vs_water_t), &vsParams);
-    render.applyUniformBlock(water.slotFSParams, water.fsParamsSize, &fsParams);
+    render.applyUniformBlock(water.slotFSParams, sizeof(fs_water_t), &fsParams);
     render.applyUniformBlock(water.slotFSLighting, sizeof(fs_lighting_t), &fs_lighting);
     if (water.slotFSFog != -1){
-        render.applyUniformBlock(water.slotFSFog, sizeof(float) * 8, &fs_fog);
+        render.applyUniformBlock(water.slotFSFog, sizeof(fs_fog_t), &fs_fog);
     }
-    render.applyUniformBlock(water.slotVSShadows, sizeof(shadow_projection_t), &shadowProjection);
-    render.applyUniformBlock(water.slotFSShadowProjection, sizeof(shadow_projection_t), &shadowProjection);
     render.applyUniformBlock(water.slotFSShadows, sizeof(fs_shadows_t), &fs_shadows);
-    render.applyUniformBlock(water.slotFSPointShadows, sizeof(fs_point_shadows_t), &fs_point_shadows);
-    writeCustomUniforms(water, scene);
-    applyCustomUniforms(render, water.customVSParams, frameTime, passResolution);
-    applyCustomUniforms(render, water.customFSParams, frameTime, passResolution);
+    writeParameters(water, scene);
+    applyParameters(render, water.paramsVS, effectView, passResolution);
+    applyParameters(render, water.paramsFS, effectView, passResolution);
 
     render.draw(0, water.indexCount, 1);
 
@@ -7902,8 +8749,8 @@ void RenderSystem::destroyWater(Entity entity, WaterComponent& water){
 
     if (!water.needReload){
         //Destroy shader
-        if (water.shader){
-            water.shader.reset();
+        if (water.shaderRender){
+            water.shaderRender.reset();
             ShaderPool::remove(ShaderType::WATER, water.shaderProperties, water.customShaderId);
         }
         if (water.underwaterShader){
@@ -7942,17 +8789,14 @@ void RenderSystem::destroyWater(Entity entity, WaterComponent& water){
     //Shaders uniforms
     water.slotVSParams = -1;
     water.slotFSParams = -1;
-    water.fsParamsSize = 0;
     water.slotFSLighting = -1;
     water.slotFSFog = -1;
-    water.slotVSShadows = -1;
     water.slotFSShadows = -1;
-    water.slotFSShadowProjection = -1;
-    water.slotFSPointShadows = -1;
-    water.customVSParams.clear();
-    water.customFSParams.clear();
+    water.paramsVS.clear();
+    water.paramsFS.clear();
     water.slotUnderwaterParams = -1;
-    water.customUnderwaterParams.clear();
+    water.underwaterParamsVS.clear();
+    water.underwaterParamsFS.clear();
 
     SystemRender::addQueueCommand(&changeWaterDestroy, new check_load_t{scene, entity});
 }
@@ -7984,7 +8828,7 @@ WaterComponent* RenderSystem::findUnderwater(const Vector3& eye){
     auto exclusions = scene->getComponentArray<WaterExclusionComponent>();
     for (int i = 0; i < exclusions->size(); i++){
         Transform* transform = scene->findComponent<Transform>(exclusions->getEntity(i));
-        if (transform && isInsideWaterExclusion(exclusions->getComponentFromIndex(i), *transform, eye))
+        if (transform && transform->visibleInHierarchy && isInsideWaterExclusion(exclusions->getComponentFromIndex(i), *transform, eye))
             return NULL;
     }
 
@@ -7992,7 +8836,7 @@ WaterComponent* RenderSystem::findUnderwater(const Vector3& eye){
     for (int i = 0; i < waters->size(); i++){
         WaterComponent& water = waters->getComponentFromIndex(i);
         Transform* transform = scene->findComponent<Transform>(waters->getEntity(i));
-        if (!water.underwater || !water.loaded || water.needReload || !transform || !transform->visible)
+        if (!water.underwater || !water.loaded || water.needReload || !transform || !transform->visibleInHierarchy)
             continue;
 
         const AABB& area = water.worldAABB;
@@ -8093,6 +8937,10 @@ void RenderSystem::setWaterExclusionParams(const WaterComponent& water, const Ve
         const WaterExclusionComponent& exclusion = exclusions->getComponentFromIndex(i);
         if (!exclusion.worldAABB.intersects(water.worldAABB))
             continue;
+        // a hidden exclusion cuts no hole
+        Transform* exclusionTransform = scene->findComponent<Transform>(exclusions->getEntity(i));
+        if (!exclusionTransform || !exclusionTransform->visibleInHierarchy)
+            continue;
         // a hull waits for its map in the texture
         if (exclusion.shape == WaterExclusionShape::HULL && exclusion.hullLayer >= waterExclusionMapLayers)
             continue;
@@ -8122,7 +8970,7 @@ void RenderSystem::setWaterExclusionParams(const WaterComponent& water, const Ve
 // Moving exclusions leave foam where it forms and waves spreading from where their bow
 // passed, both in a map of each water around the camera
 void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, const Transform& cameraTransform){
-    const bool running = !waterPaused && dt > 0.0;
+    const bool running = !animationPaused && dt > 0.0;
     const float step = (float)dt;
     auto waters = scene->getComponentArray<WaterComponent>();
     auto exclusions = scene->getComponentArray<WaterExclusionComponent>();
@@ -8131,7 +8979,8 @@ void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, co
         WaterExclusionComponent& exclusion = exclusions->getComponentFromIndex(i);
         Transform* transform = scene->findComponent<Transform>(exclusions->getEntity(i));
         exclusion.wakeWater = NULL_ENTITY;
-        if ((exclusion.wakeFoam <= 0.0f && exclusion.wakeWaves <= 0.0f) || !transform || exclusion.aabb.isNull()){
+        // hidden counts as off, so it leaves no trail when shown elsewhere
+        if ((exclusion.wakeFoam <= 0.0f && exclusion.wakeWaves <= 0.0f) || !transform || !transform->visibleInHierarchy || exclusion.aabb.isNull()){
             resetWaterWake(exclusion);
             continue;
         }
@@ -8157,7 +9006,7 @@ void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, co
         for (int w = 0; w < waters->size(); w++){
             const WaterComponent& water = waters->getComponentFromIndex(w);
             Transform* waterTransform = scene->findComponent<Transform>(waters->getEntity(w));
-            if (!water.loaded || !waterTransform || !waterTransform->visible)
+            if (!water.loaded || !waterTransform || !waterTransform->visibleInHierarchy)
                 continue;
             const AABB& area = water.worldAABB;
             if (center.x < area.getMinimum().x || center.x > area.getMaximum().x ||
@@ -8188,6 +9037,12 @@ void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, co
         }
     }
 
+    // with nothing to stamp, an empty map stays empty
+    bool stamps = false;
+    for (int i = 0; i < exclusions->size() && !stamps; i++){
+        stamps = !exclusions->getComponentFromIndex(i).wakeHistory.empty();
+    }
+
     for (int w = 0; w < waters->size(); w++){
         WaterComponent& water = waters->getComponentFromIndex(w);
         const Entity waterEntity = waters->getEntity(w);
@@ -8211,12 +9066,18 @@ void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, co
             water.wakeWaves.assign(count, 0.0f);
             water.wakeTexels.assign(count * 4, 0);
             water.wakeTexelSize = texel;
+            water.wakeEmpty = false;
             upload = true;
         }
         if (!water.wakeTexture.isCreated()){
             if (!water.wakeTexture.createDynamicTexture("water|wake", size, size, ColorFormat::RGBA, TextureFilter::LINEAR, TextureWrap::REPEAT))
                 continue;
+            water.wakeEmpty = false;
             upload = true;
+        }
+        if (water.wakeEmpty && !stamps){
+            water.wakeActive = crossed;
+            continue;
         }
 
         // around what the camera looks at, never far from the eye
@@ -8266,6 +9127,7 @@ void RenderSystem::updateWaterWakes(double dt, const CameraComponent& camera, co
         // update() can run more than once per frame, uploaded in draw()
         water.wakeNeedUpload = true;
         water.wakeActive = strongest > 0.004f || crossed;
+        water.wakeEmpty = strongest <= 0.0f;
     }
 }
 
@@ -8285,12 +9147,14 @@ bool RenderSystem::loadUnderwater(WaterComponent& water){
     if (water.underwaterLoaded)
         return true;
 
-    water.customUnderwaterShaderId = ShaderPool::registerCustomShader(water.customUnderwaterShader);
+    // the water's shader file, which may fill getUnderwaterColor
+    const std::string& waterShader = water.shader.empty() ? scene->getDefaultCustomShader(ShaderType::WATER) : water.shader;
+    water.customUnderwaterShaderId = ShaderPool::registerCustomShader(waterShader);
     water.underwaterShader = ShaderPool::get(ShaderType::UNDERWATER, 0, water.customUnderwaterShaderId);
     if (!water.underwaterShader->isCreated()){
-        // as in loadWater, a fork that failed to compile falls back to the built-in shader
+        // a failed shader falls back to the built-in
         if (water.customUnderwaterShaderId != 0 && ShaderPool::isShaderBuildFailed(ShaderType::UNDERWATER, 0, water.customUnderwaterShaderId)){
-            Log::error("Custom shader '%s' failed to compile; using the built-in shader", water.customUnderwaterShader.c_str());
+            Log::error("Custom shader '%s' failed to compile; using the built-in shader", waterShader.c_str());
             water.customUnderwaterShaderId = 0;
             water.underwaterShader = ShaderPool::get(ShaderType::UNDERWATER, 0);
         }
@@ -8303,8 +9167,13 @@ bool RenderSystem::loadUnderwater(WaterComponent& water){
     water.underwaterRender.beginLoad(PrimitiveType::TRIANGLES);
     water.underwaterRender.setShader(water.underwaterShader.get());
     water.slotUnderwaterParams = shaderData.getUniformBlockIndex(UniformBlockType::UNDERWATER_FS_PARAMS);
-    water.customUnderwaterParams.resolve(shaderData, "u_fs_customParams");
-    water.customUnderwaterParams.writeValues(water.shaderUniforms, scene->getInheritedShaderUniforms(ShaderType::WATER, water.customShader));
+    water.underwaterParamsVS.resolve(shaderData, "u_vs_params", ShaderStageType::VERTEX);
+    water.underwaterParamsFS.resolve(shaderData, "u_fs_params", ShaderStageType::FRAGMENT);
+    const ShaderUniformValues* inherited = scene->getInheritedShaderUniforms(ShaderType::WATER, water.shader);
+    water.underwaterParamsVS.writeObject(water.shaderUniforms, inherited);
+    water.underwaterParamsFS.writeObject(water.shaderUniforms, inherited);
+    if (!loadShaderTextures(water.shaderTextures, shaderData, water.underwaterRender))
+        return false;
     if (!water.underwaterRender.endLoad(PIP_RTT_NODEPTH, false, true, CullingMode::BACK, WindingOrder::CCW))
         return false;
 
@@ -8326,7 +9195,8 @@ void RenderSystem::drawUnderwater(WaterComponent& water, CameraComponent& camera
         if (hasIBL && skys->size() > 0 && skys->getComponentFromIndex(0).irradianceMap){
             SkyComponent& sky = skys->getComponentFromIndex(0);
             irradiance = sky.irradianceMap.get();
-            skyColor = Color::sRGBToLinear(Vector3(sky.color.x, sky.color.y, sky.color.z));
+            const Vector4 environment = getSkyEnvironment(sky);
+            skyColor = Vector3(environment.x, environment.y, environment.z);
             light = Vector3(0.0f, 0.0f, 0.0f);
         }else{
             light = scene->getGlobalIlluminationColorLinear() * scene->getGlobalIlluminationIntensity();
@@ -8352,12 +9222,15 @@ void RenderSystem::drawUnderwater(WaterComponent& water, CameraComponent& camera
     params.sceneRect = currentSceneCopyRect;
 
     ShaderData& shaderData = water.underwaterShader.get()->shaderData;
+    if (ShaderTextures::isFramebufferOutdated(water.shaderTextures))
+        loadShaderTextures(water.shaderTextures, shaderData, render);
     render.addTexture(shaderData.getTextureIndex(TextureShaderType::SCENECOLORTEXTURE), ShaderStageType::FRAGMENT, currentSceneCopy);
     render.addTexture(shaderData.getTextureIndex(TextureShaderType::DEPTHTEXTURE), ShaderStageType::FRAGMENT, currentSceneDepthTexture ? currentSceneDepthTexture : &emptyWhite);
     render.addTexture(shaderData.getTextureIndex(TextureShaderType::IRRADIANCEMAP), ShaderStageType::FRAGMENT, irradiance);
     render.applyUniformBlock(water.slotUnderwaterParams, sizeof(fs_underwater_t), &params);
-    writeCustomUniforms(water, scene);
-    applyCustomUniforms(render, water.customUnderwaterParams, frameTime, passResolution);
+    writeParameters(water, scene);
+    applyParameters(render, water.underwaterParamsVS, effectView, passResolution);
+    applyParameters(render, water.underwaterParamsFS, effectView, passResolution);
     render.draw(0, 3, 1);
 }
 
@@ -8504,6 +9377,121 @@ void RenderSystem::updateTransform(Transform& transform, Entity entity){
 
     if (hasLights){
         transform.normalMatrix = transform.modelMatrix.inverse().transpose();
+    }
+}
+
+void RenderSystem::updateTransforms(){
+    auto transforms = scene->getComponentArray<Transform>();
+
+    for (int i = 0; i < transforms->size(); i++){
+        Transform& transform = transforms->getComponentFromIndex(i);
+
+        bool visibleInHierarchy = transform.visible;
+        if (transform.parent != NULL_ENTITY){
+            Transform* transformParent = scene->findComponent<Transform>(transform.parent);
+            if (transformParent){
+                if (transformParent->needUpdate){
+                    transform.needUpdate = true;
+                }
+
+                visibleInHierarchy = transform.visible && transformParent->visibleInHierarchy;
+            }
+        }
+        // a write only on change keeps the cache line clean
+        if (transform.visibleInHierarchy != visibleInHierarchy){
+            transform.visibleInHierarchy = visibleInHierarchy;
+        }
+
+        if (transform.needUpdate){
+            updateTransform(transform, transforms->getEntity(i));
+        }
+    }
+}
+
+// vertex offsets reach past the bounds by their longest offset
+static float meshOffsetReach(const MeshComponent& mesh){
+    if (mesh.vertexOffsetMax <= 0.0f)
+        return 0.0f;
+    // the loaded shader file, the scene default included
+    for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+        if (mesh.submeshes[s].customShaderId != 0)
+            return mesh.vertexOffsetMax;
+    }
+    return 0.0f;
+}
+
+void RenderSystem::updateMeshBounds(Entity entity, Signature signature, MeshComponent& mesh, const Transform& transform, bool instanced){
+    // Bones cancel out this mesh's model matrix, so the shader draws at
+    // modelMatrix * bonesMatrix[b] * vertex and modelMatrix * aabb mis-sizes the box
+    // once posed. Each bone bounds only its own share: the whole aabb per bone works
+    // too, but unions body-sized boxes over the skeleton. Local space so the editor
+    // draws the same box.
+    mesh.skinnedAABB.setNull();
+    // the palette only moves submeshes drawn with skinning
+    SkinComponent* skin = findComponent<SkinComponent>(scene, entity, signature);
+    bool skinned = false;
+    for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+        skinned = skinned || mesh.submeshes[s].hasSkinning;
+    }
+    if (!instanced && skin && skinned){
+        const size_t boneBounds = std::min(skin->bonesAABB.size(), skin->bonesMatrix.size());
+        for (size_t b = 0; b < boneBounds; b++){
+            if (!skin->bonesAABB[b].isNull()){
+                mesh.skinnedAABB.merge(skin->bonesMatrix[b] * skin->bonesAABB[b]);
+            }
+        }
+
+        if (mesh.skinnedAABB.isNull()){ // no per-bone bounds to pose
+            const Matrix4 identityMatrix;
+            for (size_t b = 0; b < skin->bonesMatrix.size(); b++){
+                const Matrix4& bone = skin->bonesMatrix[b];
+                if (bone != identityMatrix){
+                    mesh.skinnedAABB.merge(bone * mesh.aabb);
+                }
+            }
+        }
+    }
+    // a vertex offset moves geometry up to offsetReach past its bounds
+    auto worldBounds = [&](const AABB& box){
+        AABB world = transform.modelMatrix * box;
+        const float offset = meshOffsetReach(mesh);
+        if (offset > 0.0f && box.isFinite() && box != AABB::ZERO){
+            const Vector3 reach(offset, offset, offset);
+            world.setExtents(world.getMinimum() - reach, world.getMaximum() + reach);
+        }
+        return world;
+    };
+    mesh.worldAABB = worldBounds(mesh.skinnedAABB.isNull() ? mesh.aabb : mesh.skinnedAABB);
+
+    // Tilemap chunk bounds are refreshed with the mesh AABB: rebuilding a
+    // tilemap recalculates that AABB, and MeshSystem updates before this
+    // system, so new chunks are always current before draw().
+    if (signature.test(scene->getComponentId<TilemapComponent>())){
+        TilemapComponent& tilemap = scene->getComponent<TilemapComponent>(entity);
+        for (TilemapChunk& chunk : tilemap.chunks){
+            chunk.worldAABB = worldBounds(chunk.aabb);
+        }
+    }
+}
+
+void RenderSystem::updateWorldBounds(){
+    auto meshes = scene->getComponentArray<MeshComponent>();
+    for (int i = 0; i < meshes->size(); i++){
+        MeshComponent& mesh = meshes->getComponentFromIndex(i);
+        Entity entity = meshes->getEntity(i);
+        Signature signature = scene->getSignature(entity);
+        Transform* transform = findComponent<Transform>(scene, entity, signature);
+        // a settled sprite keeps its box with its copied vertices
+        if (!transform || isSpriteSettled(entity) || !(mesh.needUpdateAABB || transform->needUpdate))
+            continue;
+        // geometry still to be built or loaded, as a sprite sized by its texture: stays null
+        if (mesh.aabb == AABB::ZERO && !MeshSystem::hasGeometry(mesh))
+            continue;
+        // instances are boxed by the update, with the camera fade culling and billboards follow
+        if (signature.test(scene->getComponentId<InstancedMeshComponent>()))
+            continue;
+
+        updateMeshBounds(entity, signature, mesh, *transform, false);
     }
 }
 
@@ -8779,6 +9767,11 @@ void RenderSystem::updateMirrors(Entity mainCameraEntity){
 }
 
 void RenderSystem::updateSkyViewProjection(SkyComponent& sky, CameraComponent& camera){
+    sky.skyViewProjectionMatrix = getSkyViewProjection(camera, sky.rotation);
+    sky.needUpdateSky = false;
+}
+
+Matrix4 RenderSystem::getSkyViewProjection(const CameraComponent& camera, float rotation) const{
     Matrix4 skyViewMatrix = camera.viewMatrix;
 
     skyViewMatrix.set(3,0,0);
@@ -8789,16 +9782,16 @@ void RenderSystem::updateSkyViewProjection(SkyComponent& sky, CameraComponent& c
     skyViewMatrix.set(1,3,0);
     skyViewMatrix.set(0,3,0);
 
-    Matrix4 rotationMatrix = Quaternion(0, sky.rotation, 0).getRotationMatrix();
+    Matrix4 rotationMatrix = Quaternion(0, rotation, 0).getRotationMatrix();
 
-    sky.skyViewProjectionMatrix = camera.projectionMatrix * skyViewMatrix * rotationMatrix;
+    Matrix4 viewProjection = camera.projectionMatrix * skyViewMatrix * rotationMatrix;
 
     if (isRenderingFlipped(camera)){
         static const Matrix4 flipYMatrix = Matrix4::scaleMatrix(Vector3(1, -1, 1));
-        sky.skyViewProjectionMatrix = flipYMatrix * sky.skyViewProjectionMatrix;
+        viewProjection = flipYMatrix * viewProjection;
     }
 
-    sky.needUpdateSky = false;
+    return viewProjection;
 }
 
 void RenderSystem::updatePoints(PointsComponent& points, Transform& transform, CameraComponent& camera, Transform& camTransform){
@@ -8843,10 +9836,6 @@ void RenderSystem::sortPoints(PointsComponent& points, Transform& transform, Cam
 
 void RenderSystem::updateTerrain(TerrainComponent& terrain, Transform& transform, CameraComponent& camera, Transform& cameraTransform, int viewIndex){
     if (terrain.heightMapLoaded){
-        for (int i = 0; i < terrain.numNodes; i++){
-            terrain.nodes[i].visible = false;
-        }
-
         for (int s = 0; s < 2; s++){
             terrain.views[viewIndex].nodesbuffer[s].clear();
         }
@@ -8916,7 +9905,6 @@ bool RenderSystem::terrainNodeLODSelect(TerrainComponent& terrain, Transform& tr
     if( lodLevel == 0 ) {
         //Full resolution
         terrainNode.resolution = terrain.resolution;
-        terrainNode.visible = true;
         appendTerrainNode(terrain.views[viewIndex].nodesbuffer[0], terrainNode);
 
         return true;
@@ -8925,7 +9913,6 @@ bool RenderSystem::terrainNodeLODSelect(TerrainComponent& terrain, Transform& tr
         if( !isTerrainNodeInSphere(cameraTransform.worldPosition, terrain.ranges[lodLevel-1], box) ) {
             //Full resolution
             terrainNode.resolution = terrain.resolution;
-            terrainNode.visible = true;
             appendTerrainNode(terrain.views[viewIndex].nodesbuffer[0], terrainNode);
         } else {
             for (int i = 0; i < 4; i++) {
@@ -8934,7 +9921,6 @@ bool RenderSystem::terrainNodeLODSelect(TerrainComponent& terrain, Transform& tr
                     //Half resolution
                     child.resolution = terrain.resolution / 2;
                     child.currentRange = terrainNode.currentRange;
-                    child.visible = true;
                     appendTerrainNode(terrain.views[viewIndex].nodesbuffer[1], child);
                 }
             }
@@ -8988,18 +9974,23 @@ void RenderSystem::updateCameraSize(Entity entity){
         }
 
         if (camera.autoResize){
-            float newLeft = rect.getX();
-            float newBottom = rect.getY();
-            float newRight = rect.getWidth();
-            float newTop = rect.getHeight();
-            if (newRight <= 0.0f || newTop <= 0.0f) return;
-            float newAspect = newRight / newTop;
+            float newWidth = rect.getWidth();
+            float newHeight = rect.getHeight();
+            if (newWidth <= 0.0f || newHeight <= 0.0f) return;
+            float newAspect = newWidth / newHeight;
 
-            if ((camera.leftClip != newLeft) || (camera.bottomClip != newBottom) || (camera.rightClip != newRight) || (camera.topClip != newTop) || (camera.aspect != newAspect)){
-                camera.leftClip = newLeft;
-                camera.bottomClip = newBottom;
-                camera.rightClip = newRight;
-                camera.topClip = newTop;
+            float width = camera.rightClip - camera.leftClip;
+            float height = camera.topClip - camera.bottomClip;
+
+            if ((width != newWidth) || (height != newHeight) || (camera.aspect != newAspect)){
+                // keeps where the camera sits in its view: bottom-left (2D) or centered (3D)
+                float leftRatio = (width > 0.0f) ? camera.leftClip / width : 0.0f;
+                float bottomRatio = (height > 0.0f) ? camera.bottomClip / height : 0.0f;
+
+                camera.leftClip = leftRatio * newWidth;
+                camera.rightClip = camera.leftClip + newWidth;
+                camera.bottomClip = bottomRatio * newHeight;
+                camera.topClip = camera.bottomClip + newHeight;
                 camera.aspect = newAspect;
 
                 camera.needUpdate = true;
@@ -9206,6 +10197,29 @@ void RenderSystem::getLoadCount(size_t& loaded, size_t& total) const{
     }
 }
 
+void RenderSystem::setEffectView(Entity cameraEntity, const CameraComponent& camera, const Transform& cameraTransform){
+    effectView.eye = cameraTransform.worldPosition;
+    // worldDirection is the camera's backward axis
+    effectView.forward = -camera.worldDirection;
+    effectView.perspective = camera.type == CameraType::CAMERA_PERSPECTIVE;
+    effectView.pass = ShaderPass::COLOR;
+    // the fog looks toward the sky as the pass does
+    fs_fog.eye = Vector4(effectView.eye.x, effectView.eye.y, effectView.eye.z, effectView.perspective ? 1.0f : 0.0f);
+    fs_fog.forward_skyBlend = Vector4(effectView.forward.x, effectView.forward.y, effectView.forward.z, fs_fog.forward_skyBlend.w);
+    effectView.viewMatrix = camera.viewMatrix;
+    effectView.depthProjection = Vector4(camera.projectionMatrix[2][2], camera.projectionMatrix[2][3],
+                                         camera.projectionMatrix[3][2], camera.projectionMatrix[3][3]);
+    effectView.flipY = isRenderingFlipped(camera);
+    effectView.viewProjection = camera.viewProjectionMatrix;
+    effectView.sceneRect = Vector4(0.0f, 0.0f, 1.0f, 1.0f);
+    // depth targets start at the corner, the color pass moves this to its own
+    effectView.ditherOrigin = Vector2(0.0f, 0.0f);
+    effectView.time = (float)animationTime;
+    effectView.scene = &scene->getShaderParameterTable();
+    scene->resolveViewShaderParameters(cameraEntity, viewParameters);
+    effectView.view = &viewParameters;
+}
+
 void RenderSystem::updateCameraFrustumPlanes(const Matrix4 viewProjectionMatrix, Plane* frustumPlanes){
 
     frustumPlanes[FRUSTUM_PLANE_LEFT].normal.x = viewProjectionMatrix[0][3] + viewProjectionMatrix[0][0];
@@ -9310,12 +10324,6 @@ void RenderSystem::updateInstancedMesh(InstancedMeshComponent& instmesh, MeshCom
 
             Matrix4 instanceMatrix = translateMatrix * rotationMatrix * scaleMatrix;
 
-            instmesh.renderInstances.push_back({});
-            instmesh.renderInstances[instmesh.numVisible].instanceMatrix = instanceMatrix;
-            instmesh.renderInstances[instmesh.numVisible].color = instmesh.instances[i].color;
-            instmesh.renderInstances[instmesh.numVisible].textureRect = instmesh.instances[i].textureRect;
-            instmesh.numVisible++;
-
             const Vector3& scale = instmesh.instances[i].scale;
             InstanceBounds bounds;
             bounds.scale = std::max(std::abs(scale.x), std::max(std::abs(scale.y), std::abs(scale.z)));
@@ -9324,6 +10332,19 @@ void RenderSystem::updateInstancedMesh(InstancedMeshComponent& instmesh, MeshCom
             instmesh.renderBounds.push_back(bounds);
 
             mesh.aabb.merge(instanceMatrix * mesh.verticesAABB);
+
+            // the shaders put (0, 0, 0, 1) back
+            const Vector4& custom = instmesh.instances[i].custom;
+            instanceMatrix[0][3] = custom.x;
+            instanceMatrix[1][3] = custom.y;
+            instanceMatrix[2][3] = custom.z;
+            instanceMatrix[3][3] = custom.w;
+
+            instmesh.renderInstances.push_back({});
+            instmesh.renderInstances[instmesh.numVisible].instanceMatrix = instanceMatrix;
+            instmesh.renderInstances[instmesh.numVisible].color = instmesh.instances[i].color;
+            instmesh.renderInstances[instmesh.numVisible].textureRect = instmesh.instances[i].textureRect;
+            instmesh.numVisible++;
         }
     }
 
@@ -9626,15 +10647,17 @@ void RenderSystem::updateLightFromScene(LightComponent& light, Transform& transf
 
                 // Get slice bounding sphere and create light ortho
                 for (int ca = 0; ca < light.numShadowCascades; ca++) {
-                    projectionMatrix[ca] = getStableDirLightProjection(viewMatrix, camera.viewMatrix, fov, ratio, splitNear[ca], splitFar[ca] + planeFarOffset, shadowMaxDistance * 0.5f);
+                    // the next cascade fades in over a band past the split
+                    float splitBlend = (light.shadowCascadeBlend && ca + 1 < (int)light.numShadowCascades)
+                        ? std::min(planeFarOffset, 0.2f * (splitFar[ca] - splitNear[ca])) : 0.0f;
+
+                    projectionMatrix[ca] = getStableDirLightProjection(viewMatrix, camera.viewMatrix, fov, ratio, splitNear[ca], splitFar[ca] + splitBlend, shadowMaxDistance * 0.5f);
 
                     light.cameras[ca].lightViewMatrix = viewMatrix;
                     light.cameras[ca].lightProjectionMatrix = projectionMatrix[ca];
                     light.cameras[ca].lightViewProjectionMatrix = projectionMatrix[ca] * viewMatrix;
                     light.cameras[ca].nearFar = Vector2(splitNear[ca], splitFar[ca]);
-                    // the next cascade fades in over part of the planeFarOffset this one covers
-                    light.cameras[ca].splitBlend = (ca + 1 < (int)light.numShadowCascades)
-                        ? std::min(planeFarOffset, 0.2f * (splitFar[ca] - splitNear[ca])) : 0.0f;
+                    light.cameras[ca].splitBlend = splitBlend;
                     updateCameraFrustumPlanes(light.cameras[ca].lightViewProjectionMatrix, light.cameras[ca].frustumPlanes);
                 }
 
@@ -9818,28 +10841,39 @@ bool RenderSystem::usesAlphaMask(const Material& material, bool textureShadow){
         (material.alphaMode == MaterialAlphaMode::AUTO && textureShadow);
 }
 
-// a texture cannot be sampled in the pass that renders into it; objects showing a
-// camera's framebuffer must be skipped when drawing that same camera
-bool RenderSystem::samplesCameraTarget(const CameraComponent& camera, const MeshComponent& mesh){
-    if (!camera.renderToTexture)
+// a texture cannot be sampled in the pass that renders into it; what shows the
+// framebuffer a pass draws into must be skipped
+bool RenderSystem::samplesTarget(const Framebuffer* target, const Submesh& submesh, bool depth){
+    if (!target)
         return false;
 
-    for (unsigned int i = 0; i < mesh.numSubmeshes; i++){
-        const Material& material = mesh.submeshes[i].material;
-        if (material.baseColorTexture.getFramebuffer() == camera.framebuffer ||
-            material.metallicRoughnessTexture.getFramebuffer() == camera.framebuffer ||
-            material.normalTexture.getFramebuffer() == camera.framebuffer ||
-            material.occlusionTexture.getFramebuffer() == camera.framebuffer ||
-            material.emissiveTexture.getFramebuffer() == camera.framebuffer){
+    const Material& material = submesh.material;
+    ShaderRender* shader = depth ? submesh.depthShader.get() : submesh.shader.get();
+    // only the maps the shader has
+    auto samples = [&](const Texture& texture, TextureShaderType type){
+        return samplesTarget(target, texture) && shader && shader->shaderData.getTextureIndex(type).first != -1;
+    };
+
+    return samplesTarget(target, material.shaderTextures, shader) ||
+        samples(material.baseColorTexture, depth ? TextureShaderType::DEPTHTEXTURE : TextureShaderType::BASECOLOR) ||
+        samples(material.metallicRoughnessTexture, TextureShaderType::METALLICROUGHNESS) ||
+        samples(material.normalTexture, TextureShaderType::NORMAL) ||
+        samples(material.occlusionTexture, TextureShaderType::OCCULSION) ||
+        samples(material.emissiveTexture, TextureShaderType::EMISSIVE);
+}
+
+bool RenderSystem::samplesTarget(const Framebuffer* target, const Texture& texture){
+    return target && texture.getFramebuffer() == target;
+}
+
+// on a parameter the shader samples; any texture counts before it is built
+bool RenderSystem::samplesTarget(const Framebuffer* target, const ShaderTextureValues& textures, ShaderRender* shader){
+    for (const auto& texture : textures){
+        if (samplesTarget(target, texture.second) && (!shader || shader->shaderData.samplesTexture(texture.first)))
             return true;
-        }
     }
 
     return false;
-}
-
-bool RenderSystem::samplesCameraTarget(const CameraComponent& camera, const Texture& texture){
-    return camera.renderToTexture && texture.getFramebuffer() == camera.framebuffer;
 }
 
 bool RenderSystem::isRenderingFlipped(const CameraComponent& camera) const{
@@ -9857,22 +10891,46 @@ bool RenderSystem::isRenderingFlipped(const CameraComponent& camera) const{
 }
 
 bool RenderSystem::isFixedResolutionActive() const{
-    // main scene only: layer scenes keep rendering at native resolution on top
-    return !disableFixedResolution
-        && scene->isFixedResolutionEnabled()
-        && scene->getFixedResolutionWidth() > 0
-        && scene->getFixedResolutionHeight() > 0
-        && Engine::getMainScene() == scene;
+    return fixedResolutionActive;
+}
+
+void RenderSystem::updateFixedResolution(){
+    // main scene only: layer scenes keep rendering at native resolution on top, a camera texture keeps its size
+    CameraComponent* camera = scene->findComponent<CameraComponent>(scene->getRenderCamera());
+    bool active = !disableFixedResolution && scene->isFixedResolutionEnabled() && Engine::getMainScene() == scene &&
+        camera && !camera->renderToTexture && Engine::isViewLoaded();
+    // the draw takes the target as it is now, so a later change waits for the next update
+    if (active){
+        loadBlit();
+        active = blitLoaded && ensureFixedResFramebuffer(scene->getFixedResolutionWidth(),
+            scene->getFixedResolutionHeight(), scene->getFixedResolutionFilter());
+    }
+    // the blit pipeline is kept, it is cheap and may be turned on again
+    if (!active && fixedResFramebuffer.isCreated()){
+        fixedResFramebuffer.destroy();
+        fixedResWidth = 0;
+        fixedResHeight = 0;
+    }
+
+    if (active != fixedResolutionActive){
+        fixedResolutionActive = active;
+        // the flip is baked in the MVP matrices
+        if (camera){
+            camera->needUpdate = true;
+        }
+    }
 }
 
 void RenderSystem::updateSwapchainRedirect(){
-    // SSR, the post-process chain and the scene copy of a water need the scene in an offscreen
+    // SSR, the post-process chain and the scene copy of a water or a mesh need the scene in an offscreen
     // color buffer. Without a framebuffer destination (exported builds) the color pass is redirected
     // into it and the last pass targets the swapchain. Main scene only: a layer scene
     // composites over the scene below, and its own pass would clear it.
-    bool redirect = false;
+    Framebuffer* redirect = nullptr;
 
-    if (!Engine::getFramebuffer() && !isFixedResolutionActive()
+    // a camera drawing into a texture never reaches the swapchain
+    const CameraComponent* camera = scene->findComponent<CameraComponent>(scene->getRenderCamera());
+    if (!Engine::getFramebuffer() && !isFixedResolutionActive() && camera && !camera->renderToTexture
             && Engine::getMainScene() == scene && Engine::isViewLoaded()){
         unsigned int w = (unsigned int)Engine::getViewRect().getWidth();
         unsigned int h = (unsigned int)Engine::getViewRect().getHeight();
@@ -9881,32 +10939,43 @@ void RenderSystem::updateSwapchainRedirect(){
         // redirect only starts once everything it needs exists
         if (scene->isSSREnabled()){
             loadSSR();
-            redirect = ssrLoaded && ensureSSRFramebuffers(w, h) && ensureGBufferFramebuffer(w, h);
+            if (ssrLoaded && ensureSSRFramebuffers(w, h) && ensureGBufferFramebuffer(w, h)){
+                redirect = &sceneColorFramebuffer;
+            }
         }
-        if (!redirect && !scene->getPostProcessPasses().empty()){
+        if (!redirect && wantsPostProcess(*camera)){
             loadPostProcess();
-            loadBlit();
-            redirect = postProcessLoaded && blitLoaded && !postProcessPasses.empty()
-                    && ensurePostProcessFramebuffers(w, h);
+            bool bloom = false;
+            bool toneMapping = false;
+            if (preparePostProcess(w, h, bloom, toneMapping)){
+                redirect = &postProcessFramebuffer[0];
+            }
         }
 
-        bool copyingWater = false;
+        bool copiesScene = !sceneColorReaders.empty();
         auto waters = scene->getComponentArray<WaterComponent>();
         for (int i = 0; i < waters->size(); i++){
             const WaterComponent& water = waters->getComponentFromIndex(i);
-            copyingWater = copyingWater || water.refraction || water.underwater;
+            copiesScene = copiesScene || water.refraction || water.underwater;
         }
-        if (!redirect && copyingWater){
+        if (!redirect && copiesScene && ensureSceneColorFramebuffer(w, h)){
+            redirect = &sceneColorFramebuffer;
+        }
+
+        // the draw can always present it with a blit, also when its effect is off by then
+        if (redirect){
             loadBlit();
-            redirect = blitLoaded && ensureSceneColorFramebuffer(w, h);
+            if (!blitLoaded){
+                redirect = nullptr;
+            }
         }
     }
 
-    if (redirect != swapchainRedirect){
-        swapchainRedirect = redirect;
+    if ((redirect != nullptr) != (swapchainRedirect != nullptr)){
         // the flip is baked in the MVP matrices
         scene->getComponent<CameraComponent>(scene->getRenderCamera()).needUpdate = true;
     }
+    swapchainRedirect = redirect;
 }
 
 void RenderSystem::updateMVP(size_t index, Transform& transform, CameraComponent& camera, Transform& cameraTransform){
@@ -10047,6 +11116,9 @@ void RenderSystem::update(double dt){
         return;
     }
 
+    // once a frame, as the MVPs bake its flip
+    updateFixedResolution();
+
     spriteUpdates++;
 
     checkLightsAndShadow();
@@ -10058,30 +11130,10 @@ void RenderSystem::update(double dt){
         needReloadMeshes();
     }
 
+    updateTransforms();
+
     auto transforms = scene->getComponentArray<Transform>();
     auto cameras = scene->getComponentArray<CameraComponent>();
-
-    for (int i = 0; i < transforms->size(); i++){
-        Transform& transform = transforms->getComponentFromIndex(i);
-
-        if (transform.parent != NULL_ENTITY){
-            Transform* transformParent = scene->findComponent<Transform>(transform.parent);
-            if (transformParent){
-                if (transformParent->needUpdate){
-                    transform.needUpdate = true;
-                }
-
-                if (transformParent->needUpdateChildVisibility){
-                    transform.visible = transformParent->visible;
-                    transform.needUpdateChildVisibility = true;
-                }
-            }
-        }
-
-        if (transform.needUpdate){
-            updateTransform(transform, transforms->getEntity(i));
-        }
-    }
 
     auto models = scene->getComponentArray<ModelComponent>();
     for (int i = 0; i < models->size(); i++) {
@@ -10251,6 +11303,7 @@ void RenderSystem::update(double dt){
 
     auto skys = scene->getComponentArray<SkyComponent>();
     bool newHasIBL = false;
+    skyCaptureElapsed += (float)dt;
     if (skys->size() > 0){
         SkyComponent& sky = skys->getComponentFromIndex(0);
         Entity entity = skys->getEntity(0);
@@ -10280,7 +11333,8 @@ void RenderSystem::update(double dt){
             loadSky(entity, sky, pipelines);
         }
 
-        newHasIBL = sky.envMapsLoaded;
+        // a shader sky has its maps from its first capture, black until then
+        newHasIBL = sky.envMapsLoaded || isSkyCaptured(sky);
     }
 
     if (hasIBL != newHasIBL){
@@ -10303,6 +11357,15 @@ void RenderSystem::update(double dt){
         }
         updateWater(entity, water, *transform, pipelines, dt);
     }
+    // the passes load first, so the meshes know whether to build depth shaders for them
+    if (wantsPostProcess(mainCamera)){
+        loadPostProcess();
+    }else{
+        // rebuilt by the update that wants it again, so a draw never runs a stale chain
+        postProcessLoaded = false;
+        postProcessNeedsDepth = false;
+    }
+    newHasWaterDepth = newHasWaterDepth || !sceneDepthReaders.empty() || postProcessNeedsDepth;
 
     if (hasWaterDepth != newHasWaterDepth){
         hasWaterDepth = newHasWaterDepth;
@@ -10346,7 +11409,6 @@ void RenderSystem::update(double dt){
                 meshes->getComponentFromIndex(sprite.meshIndex).worldAABB.setExtents(
                     bounds.lo[0], bounds.lo[1], bounds.lo[2], bounds.hi[0], bounds.hi[1], bounds.hi[2]);
             }
-            transform.needUpdateChildVisibility = false;
             transform.needUpdate = false;
             continue;
         }
@@ -10357,6 +11419,8 @@ void RenderSystem::update(double dt){
             MeshComponent& mesh = scene->getComponent<MeshComponent>(entity);
 
             TerrainComponent* terrain = findComponent<TerrainComponent>(scene, entity, signature);
+
+            auto offsetReach = [&](){ return meshOffsetReach(mesh); };
 
             InstancedMeshComponent* instmesh = findComponent<InstancedMeshComponent>(scene, entity, signature);
             if (instmesh){
@@ -10401,7 +11465,7 @@ void RenderSystem::update(double dt){
 
                 instmesh->needUpdateInstances = false;
 
-                InstanceViewSettings viewSettings = {instmesh->cullInstances, mesh.castShadows, mesh.lodEnabled, mesh.lodBias, instmesh->cullDistance};
+                InstanceViewSettings viewSettings = {instmesh->cullInstances, mesh.castShadows, mesh.lodEnabled, mesh.lodBias, instmesh->cullDistance, offsetReach()};
                 if (transform.needUpdate || viewSettings != instmesh->viewSettings){
                     instmesh->viewSettings = viewSettings;
                     instanceViewsDirty = true;
@@ -10482,17 +11546,22 @@ void RenderSystem::update(double dt){
                     }
                 }
 
+                // a recreated framebuffer is new for every pass
+                if (!mesh.submeshes[s].needUpdateTexture && checkPBRFrabebufferUpdate(mesh.submeshes[s].material)){
+                    mesh.submeshes[s].needUpdateTexture = true;
+                }
+
                 if (mesh.submeshes[s].needUpdateTexture){
                     if (terrain){
                         transform.needUpdate = true;
                     }
-                    if (mesh.submeshes[s].textureShadow){
+                    if (mesh.submeshes[s].textureShadow || (mesh.submeshes[s].depthShader && !mesh.submeshes[s].depthShader->shaderData.textureParameters.empty())){
                         mesh.submeshes[s].needUpdateDepthTexture = true;
                     }
                     if (mesh.submeshes[s].gbufferShader){
                         mesh.submeshes[s].needUpdateGBufferTexture = true;
                     }
-                    if (checkPBRTextures(mesh.submeshes[s].material, mesh.receiveLights)){
+                    if (checkPBRTextures(mesh.submeshes[s].material, mesh, getSceneShading())){
                         if (!(mesh.submeshes[s].shaderProperties & (1 << 1)) && !(mesh.submeshes[s].shaderProperties & (1 << 2))){ // not 'Uv1' and not 'Uv2'
                             mesh.needReload = true;
                         }
@@ -10525,50 +11594,8 @@ void RenderSystem::update(double dt){
                 loadMesh(entity, mesh, pipelines, instmesh, terrain);
             }
             if (mesh.needUpdateAABB || transform.needUpdate){
-                // Bones cancel out this mesh's model matrix, so the shader draws at
-                // modelMatrix * bonesMatrix[b] * vertex and modelMatrix * aabb mis-sizes the box
-                // once posed. Each bone bounds only its own share: the whole aabb per bone works
-                // too, but unions body-sized boxes over the skeleton. Local space so the editor
-                // draws the same box.
-                mesh.skinnedAABB.setNull();
-                // the palette only moves submeshes drawn with skinning
-                SkinComponent* skin = findComponent<SkinComponent>(scene, entity, signature);
-                bool skinned = false;
-                for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
-                    skinned = skinned || mesh.submeshes[s].hasSkinning;
-                }
-                if (!instmesh && skin && skinned){
-                    const size_t boneBounds = std::min(skin->bonesAABB.size(), skin->bonesMatrix.size());
-                    for (size_t b = 0; b < boneBounds; b++){
-                        if (!skin->bonesAABB[b].isNull()){
-                            mesh.skinnedAABB.merge(skin->bonesMatrix[b] * skin->bonesAABB[b]);
-                        }
-                    }
-
-                    if (mesh.skinnedAABB.isNull()){ // no per-bone bounds to pose
-                        const Matrix4 identityMatrix;
-                        for (size_t b = 0; b < skin->bonesMatrix.size(); b++){
-                            const Matrix4& bone = skin->bonesMatrix[b];
-                            if (bone != identityMatrix){
-                                mesh.skinnedAABB.merge(bone * mesh.aabb);
-                            }
-                        }
-                    }
-                }
-                mesh.worldAABB = mesh.skinnedAABB.isNull() ? (transform.modelMatrix * mesh.aabb)
-                                                           : (transform.modelMatrix * mesh.skinnedAABB);
-
+                updateMeshBounds(entity, signature, mesh, transform, instmesh != nullptr);
                 mesh.needUpdateAABB = false;
-
-                // Tilemap chunk bounds are refreshed with the mesh AABB: rebuilding a
-                // tilemap recalculates that AABB, and MeshSystem updates before this
-                // system, so new chunks are always current before draw().
-                if (signature.test(scene->getComponentId<TilemapComponent>())){
-                    TilemapComponent& tilemap = scene->getComponent<TilemapComponent>(entity);
-                    for (TilemapChunk& chunk : tilemap.chunks){
-                        chunk.worldAABB = transform.modelMatrix * chunk.aabb;
-                    }
-                }
             }
 
             settleSprite(entity, signature, mesh, transform);
@@ -10739,7 +11766,6 @@ void RenderSystem::update(double dt){
 
         }
 
-        transform.needUpdateChildVisibility = false;
         transform.needUpdate = false;
     }
 
@@ -10749,6 +11775,11 @@ void RenderSystem::update(double dt){
             camera.needUpdate = false;
         }
     }
+
+    if (!animationPaused){
+        animationTime += dt;
+    }
+    scene->updateShaderParameters(dt, animationPaused);
 
     updateWaterWakes(dt, mainCamera, mainCameraTransform);
 
@@ -10789,8 +11820,6 @@ void RenderSystem::draw(){
     auto transforms = scene->getComponentArray<Transform>();
     auto cameras = scene->getComponentArray<CameraComponent>();
 
-    frameTime = (float)Engine::getSystemTime();
-
     updateShadowBindings();
     updateAllTerrainRenderTextures();
     Entity mainCameraEntity = scene->getRenderCamera();
@@ -10802,12 +11831,11 @@ void RenderSystem::draw(){
     updateInstanceBuffers();
     updateSkinBuffers();
 
-    // free the fixed-resolution target when the setting is turned off (the blit
-    // pipeline itself is kept; it is cheap and may be re-enabled)
-    if (!isFixedResolutionActive() && fixedResFramebuffer.isCreated()){
-        fixedResFramebuffer.destroy();
-        fixedResWidth = 0;
-        fixedResHeight = 0;
+    // shadow maps are fitted to the main camera, so effect functions see it there too
+    if (CameraComponent* effectCamera = scene->findComponent<CameraComponent>(mainCameraEntity)){
+        if (Transform* effectTransform = scene->findComponent<Transform>(mainCameraEntity)){
+            setEffectView(mainCameraEntity, *effectCamera, *effectTransform);
+        }
     }
 
     //---------Depth shader----------
@@ -10835,7 +11863,7 @@ void RenderSystem::draw(){
                 Signature signature = scene->getSignature(entity);
                 Transform* transform = findComponent<Transform>(scene, entity, signature);
 
-                if (!transform || !transform->visible){
+                if (!transform || !transform->visibleInHierarchy){
                     continue;
                 }
 
@@ -10867,10 +11895,10 @@ void RenderSystem::draw(){
                     modelViewMatrix.set(2, 2, transform->worldScale.z);
 
                     const Matrix4& projection = light.cameras[cameraIndex].lightProjectionMatrix;
-                    vsDepthParams = {modelViewMatrix, projection, projection * modelViewMatrix};
+                    vsDepthParams = {modelViewMatrix, projection, projection * modelViewMatrix, transform->normalMatrix};
                 }else{
                     const Matrix4& lightVP = light.cameras[cameraIndex].lightViewProjectionMatrix;
-                    vsDepthParams = {transform->modelMatrix, lightVP, lightVP * transform->modelMatrix};
+                    vsDepthParams = {transform->modelMatrix, lightVP, lightVP * transform->modelMatrix, transform->normalMatrix};
                 }
 
                 drawMeshDepth(
@@ -11026,6 +12054,15 @@ void RenderSystem::draw(){
         }
     }
 
+    // the sky every pass draws this frame, and its lighting when it changed
+    auto skys = scene->getComponentArray<SkyComponent>();
+    if (skys->size() > 0){
+        SkyComponent& sky = skys->getComponentFromIndex(0);
+        updateSkyParams(sky);
+        captureSky(sky);
+    }
+    updateFogSky();
+
     // Runtime-captured probes share a strict budget: one cubemap face total per
     // frame. Static probes without an authored cubemap capture once; dynamic
     // probes follow their configured update policy.
@@ -11068,6 +12105,9 @@ void RenderSystem::draw(){
             applyViewLights(cameraTransform.worldPosition);
         }
 
+        // effect functions see this camera, with its own view parameters
+        setEffectView(cameraEntity, camera, cameraTransform);
+
         int terrainView = 0;
         if (!isMainCamera){
             terrainViewCounter++;
@@ -11079,7 +12119,7 @@ void RenderSystem::draw(){
         currentSceneCopy = NULL;
 
         // Screen-space reflections (main camera only). The G-buffer geometry pass runs
-        // FIRST so SSAO can share its depth (a single geometry pre-pass feeds both
+        // FIRST so GTAO can share its depth (a single geometry pre-pass feeds both
         // effects). Further below the opaque color pass is redirected into an offscreen
         // buffer, then renderSSR() marches the G-buffer and composites reflections to the
         // real destination: a framebuffer (editor / render-to-texture / fixed resolution)
@@ -11087,28 +12127,24 @@ void RenderSystem::draw(){
         // Fixed game resolution (main scene main camera only): the color pass is
         // redirected into fixedResFramebuffer at the scene's fixed size, and
         // renderFixedResolutionBlit() upscales it to the view rect afterwards.
-        bool useFixedRes = false;
-        if (isMainCamera && !camera.renderToTexture && isFixedResolutionActive()){
-            loadBlit();
-            if (blitLoaded && ensureFixedResFramebuffer(scene->getFixedResolutionWidth(),
-                    scene->getFixedResolutionHeight(), scene->getFixedResolutionFilter())){
-                useFixedRes = true;
-            }
+        const bool useFixedRes = isMainCamera && !camera.renderToTexture && isFixedResolutionActive();
+
+        // the size the color pass draws at, which the screen-space passes take
+        unsigned int targetWidth = (unsigned int)Engine::getViewRect().getWidth();
+        unsigned int targetHeight = (unsigned int)Engine::getViewRect().getHeight();
+        if (useFixedRes){
+            targetWidth = fixedResWidth;
+            targetHeight = fixedResHeight;
+        }else if (camera.renderToTexture){
+            targetWidth = camera.framebuffer->getWidth();
+            targetHeight = camera.framebuffer->getHeight();
         }
 
         bool useSSR = false;
         FramebufferRender* ssrDestination = nullptr;
         if (isMainCamera && scene->isSSREnabled() && (Engine::getFramebuffer() || camera.renderToTexture || useFixedRes || swapchainRedirect)){
             loadSSR();
-            unsigned int sw = (unsigned int)Engine::getViewRect().getWidth();
-            unsigned int sh = (unsigned int)Engine::getViewRect().getHeight();
-            if (useFixedRes){
-                // effects run at the fixed resolution: SSR composites into the
-                // fixed-res target, which the blit then upscales
-                sw = fixedResWidth;
-                sh = fixedResHeight;
-            }
-            if (ssrLoaded && ensureSSRFramebuffers(sw, sh) && ensureGBufferFramebuffer(sw, sh)){
+            if (ssrLoaded && ensureSSRFramebuffers(targetWidth, targetHeight) && ensureGBufferFramebuffer(targetWidth, targetHeight)){
                 renderGBufferPass(camera);
                 useSSR = true;
             }
@@ -11118,70 +12154,63 @@ void RenderSystem::draw(){
         // follows the same destination-capture rule. Main scene only: its last pass
         // writes every pixel, so a layer scene would erase the scene below it.
         bool usePostProcess = false;
+        bool useBloom = false;
+        bool useToneMapping = false;
         FramebufferRender* postDestination = nullptr;
-        if (isMainCamera && !scene->getPostProcessPasses().empty()
-                && (Engine::getMainScene() == scene || camera.renderToTexture)
+        if (isMainCamera && !scene->isBloomEnabled() && bloomLevels > 0){
+            destroyBloomFramebuffers();
+        }
+        // the passes as update loaded them, before the meshes picked their depth shaders
+        if (isMainCamera && wantsPostProcess(camera)
                 && (Engine::getFramebuffer() || camera.renderToTexture || useFixedRes || swapchainRedirect)){
-            loadPostProcess();
-
             // only a swapchain destination ends the chain with a blit
             bool needsBlit = !(Engine::getFramebuffer() || camera.renderToTexture || useFixedRes);
             if (needsBlit){
                 loadBlit();
             }
-
-            unsigned int pw = useSSR ? ssrWidth : (unsigned int)Engine::getViewRect().getWidth();
-            unsigned int ph = useSSR ? ssrHeight : (unsigned int)Engine::getViewRect().getHeight();
-            if (useFixedRes){
-                pw = fixedResWidth;
-                ph = fixedResHeight;
-            }
-
-            if (postProcessLoaded && !postProcessPasses.empty() && (!needsBlit || blitLoaded)
-                    && ensurePostProcessFramebuffers(pw, ph)){
-                usePostProcess = true;
-
-                // a pass sampling depth needs the pre-pass when neither SSR nor SSAO ran
-                if (postProcessNeedsDepth && !useSSR && !scene->isSSAOEnabled()
-                        && ensureDepthPrePassFramebuffer(pw, ph)){
-                    renderDepthPrePass(camera);
-                }
+            if (!needsBlit || blitLoaded){
+                usePostProcess = preparePostProcess(targetWidth, targetHeight, useBloom, useToneMapping);
             }
         }
 
         // Screen-space AO is produced once for the main camera before its color pass.
         // When SSR is active its G-buffer already holds the camera depth (color[0]), so
-        // SSAO reuses it instead of running a second geometry pre-pass. Other cameras
-        // sample empty white (AO = 1) so their USE_SSAO meshes are unaffected.
-        currentSSAOTexture = &emptyWhite;
-        if (isMainCamera && scene->isSSAOEnabled()){
+        // GTAO reuses it instead of running a second geometry pre-pass. Other cameras
+        // sample empty white (AO = 1) so their USE_GTAO meshes are unaffected.
+        currentGTAOTexture = &emptyWhite;
+        if (isMainCamera && scene->isGTAOEnabled()){
             TextureRender* sharedDepth = useSSR ? &gbufferFramebuffer.getRender().getColorAttachmentTexture(0) : nullptr;
-            renderSSAO(camera, sharedDepth);
+            renderGTAO(camera, sharedDepth);
+        }else if (isMainCamera && gtaoFramebuffer.isCreated()){
+            // switched off, so its buffers go
+            gtaoFramebuffer.destroy();
+            gtaoBlurFramebuffer.destroy();
+            gtaoWidth = 0;
+            gtaoHeight = 0;
         }
 
-        // water depth from the SSR G-buffer, a pre-pass already drawn or its own pre-pass
+        // scene depth from the SSR G-buffer, a pre-pass already drawn or its own pre-pass
         if (isMainCamera && hasWaterDepth){
             if (useSSR){
                 currentSceneDepthTexture = &gbufferFramebuffer.getRender().getColorAttachmentTexture(0);
             }else{
-                if (!depthPrePassRendered){
-                    unsigned int dw = (unsigned int)Engine::getViewRect().getWidth();
-                    unsigned int dh = (unsigned int)Engine::getViewRect().getHeight();
-                    if (useFixedRes){
-                        dw = fixedResWidth;
-                        dh = fixedResHeight;
-                    }else if (camera.renderToTexture){
-                        dw = camera.framebuffer->getWidth();
-                        dh = camera.framebuffer->getHeight();
-                    }
-                    if (ensureDepthPrePassFramebuffer(dw, dh)){
-                        renderDepthPrePass(camera);
-                    }
+                if (!depthPrePassRendered && ensureDepthPrePassFramebuffer(targetWidth, targetHeight)){
+                    renderDepthPrePass(camera);
                 }
                 if (depthPrePassRendered){
-                    currentSceneDepthTexture = &ssaoDepthFramebuffer.getRender().getColorTexture();
+                    currentSceneDepthTexture = &depthPrePassFramebuffer.getRender().getColorTexture();
                 }
             }
+        }
+        // the SSR G-buffer has the depth, or nothing reads it
+        if (isMainCamera && depthPrePassFramebuffer.isCreated() && (useSSR || (!scene->isGTAOEnabled() && !hasWaterDepth))){
+            depthPrePassFramebuffer.destroy();
+        }
+
+        // SSR, post-process and fixed resolution draw into buffers of their own
+        currentTarget = NULL;
+        if (!useSSR && !usePostProcess && !useFixedRes){
+            currentTarget = camera.renderToTexture ? camera.framebuffer : Engine::getFramebuffer();
         }
 
         // the waters this pass draws: transparencies across them go before them, the rest after
@@ -11194,8 +12223,9 @@ void RenderSystem::draw(){
             WaterComponent& water = waters->getComponentFromIndex(w);
             Transform* waterTransform = scene->findComponent<Transform>(waterEntity);
             // a water cannot sample its own reflection while rendering it
-            if (!water.loaded || water.needReload || !waterTransform || !waterTransform->visible ||
-                    getMirrorCamera(waterEntity) == cameraEntity || !isInsideCamera(camera, water.worldAABB))
+            if (!water.loaded || water.needReload || !waterTransform || !waterTransform->visibleInHierarchy ||
+                    getMirrorCamera(waterEntity) == cameraEntity || !isInsideCamera(camera, water.worldAABB) ||
+                    samplesTarget(currentTarget, water.normalTexture) || samplesTarget(currentTarget, water.shaderTextures, water.shaderRender.get()))
                 continue;
 
             const Vector3& eye = cameraTransform.worldPosition;
@@ -11206,11 +12236,14 @@ void RenderSystem::draw(){
 
         // the water the main camera is inside of, even with its surface out of view
         WaterComponent* underwater = (isMainCamera && !disableUnderwater) ? findUnderwater(cameraTransform.worldPosition) : NULL;
-        currentUnderwater = (underwater && loadUnderwater(*underwater)) ? underwater : NULL;
+        // not through a fade that samples what the pass draws into
+        const bool fades = underwater && loadUnderwater(*underwater) &&
+            !samplesTarget(currentTarget, underwater->shaderTextures, underwater->underwaterShader.get());
+        currentUnderwater = fades ? underwater : NULL;
 
-        // the swapchain redirect of a water copying the scene, when no other effect took it
+        // the buffer update redirected the frame into, also when its effect was turned off since
         const bool useSceneTarget = isMainCamera && swapchainRedirect && !useSSR && !usePostProcess
-                && !camera.renderToTexture && sceneColorFramebuffer.isCreated();
+                && !camera.renderToTexture && swapchainRedirect->isCreated();
 
         // whether this camera's color pass targets an offscreen framebuffer
         // (selects PIP_RTT pipelines and flipped rendering on GL)
@@ -11218,9 +12251,20 @@ void RenderSystem::draw(){
         PipelineType colorPip = colorPipeline(camera, offscreenTarget);
         bool distanceSort = sortsByDistance(camera);
 
+        // a mesh sampling the scene draws after a copy of it
+        bool sceneColorMeshes = false;
+        for (Entity reader : sceneColorReaders){
+            const Transform* readerTransform = scene->findComponent<Transform>(reader);
+            const MeshComponent* readerMesh = scene->findComponent<MeshComponent>(reader);
+            if (!readerTransform || !readerMesh || !readerTransform->visibleInHierarchy)
+                continue;
+            const InstancedMeshComponent* readerInstances = scene->findComponent<InstancedMeshComponent>(reader);
+            sceneColorMeshes = sceneColorMeshes || !cullsBatch(*readerMesh, readerInstances) || isInsideCamera(camera, readerMesh->worldAABB);
+        }
+
         // the main camera copies its scene before the water: refraction and the underwater fade
         // sample the copy, and SSR composites into it first so the reflections stay under the water
-        bool copyScene = isMainCamera && offscreenTarget && (refractingWater || currentUnderwater || (useSSR && !passWaters.empty()));
+        bool copyScene = isMainCamera && offscreenTarget && (refractingWater || currentUnderwater || (useSSR && !passWaters.empty()) || sceneColorMeshes);
         if (copyScene){
             loadBlit();
             copyScene = blitLoaded;
@@ -11293,9 +12337,9 @@ void RenderSystem::draw(){
                 camera.render.startRenderPass(&Engine::getFramebuffer()->getRender());
             }else if (useSceneTarget){
                 // presented by a blit once the pass is done
-                colorPassViewport = Rect(0, 0, (float)sceneColorFramebuffer.getWidth(), (float)sceneColorFramebuffer.getHeight());
-                colorTarget = &sceneColorFramebuffer;
-                camera.render.startRenderPass(&sceneColorFramebuffer.getRender());
+                colorPassViewport = Rect(0, 0, (float)swapchainRedirect->getWidth(), (float)swapchainRedirect->getHeight());
+                colorTarget = swapchainRedirect;
+                camera.render.startRenderPass(&swapchainRedirect->getRender());
             }else{
                 camera.render.startRenderPass();
             }
@@ -11310,6 +12354,16 @@ void RenderSystem::draw(){
         }
 
         passResolution = Vector2(colorPassViewport.getWidth(), colorPassViewport.getHeight());
+        // a flipped or offset color target dithers the pixels the depth passes do
+        effectView.ditherOrigin = Vector2(colorPassViewport.getX(),
+            colorPassViewport.getY() + (isRenderingFlipped(camera) ? colorPassViewport.getHeight() : 0.0f));
+        // GTAO maps onto this pass; update() skips paused frames
+        const float passWidth = colorPassViewport.getWidth();
+        const float passHeight = colorPassViewport.getHeight();
+        fs_lighting.viewportInfo = Vector4(passWidth > 0.0f ? 1.0f / passWidth : 0.0f, passHeight > 0.0f ? 1.0f / passHeight : 0.0f,
+                                           (isMainCamera && scene->isGTAODebug()) ? 1.0f : 0.0f, isRenderingFlipped(camera) ? 1.0f : 0.0f);
+        // bars are centered: same origin from the top or bottom
+        fs_lighting.viewportOrigin = Vector4(colorPassViewport.getX(), colorPassViewport.getY(), 0.0f, 0.0f);
 
 
         //---------Draw opaque meshes and UI----------
@@ -11340,7 +12394,7 @@ void RenderSystem::draw(){
                 }
 
                 MeshComponent& mesh = scene->getComponent<MeshComponent>(entity);
-                if (!transform.visible || samplesCameraTarget(camera, mesh)){
+                if (!transform.visibleInHierarchy){
                     continue;
                 }
 
@@ -11351,7 +12405,7 @@ void RenderSystem::draw(){
                 }
                 TilemapComponent* tilemap = findComponent<TilemapComponent>(scene, entity, signature);
 
-                if (!mesh.transparent){
+                if (!mesh.transparent && !mesh.readsSceneColor && !mesh.readsSceneDepth){
                     // culled before the sort
                     if (cullsBatch(mesh, instmesh) && !isInsideCamera(camera, mesh.worldAABB))
                         continue;
@@ -11372,19 +12426,15 @@ void RenderSystem::draw(){
             }
         }
 
-        // the same draws, depth only, with the color pass's own MVP; a color fork
-        // without a depth fork is left out since its vertices may not match
+        // the same draws, depth only, with the color pass's own MVP
         if (depthPrepass){
             const PipelineType prepassPip = offscreenTarget ? PIP_ZPREPASS_RTT : PIP_ZPREPASS;
-            const bool sceneColorFork = !scene->getDefaultMeshShader().empty();
             Matrix4 renderVP = camera.viewProjectionMatrix;
             if (isRenderingFlipped(camera)){
                 renderVP = Matrix4::scaleMatrix(Vector3(1, -1, 1)) * renderVP;
             }
             for (const OpaqueRenderData& opaque : opaqueRenders){
-                if ((sceneColorFork || !opaque.mesh->customShader.empty()) && opaque.mesh->customDepthShader.empty())
-                    continue;
-                vs_depth_t params = {opaque.transform->modelMatrix, renderVP, opaque.transform->modelViewProjectionMatrix};
+                vs_depth_t params = {opaque.transform->modelMatrix, renderVP, opaque.transform->modelViewProjectionMatrix, opaque.transform->normalMatrix};
                 drawMeshDepth(*opaque.mesh, *opaque.transform, camera.farClip, camera.frustumPlanes, params, opaque.instmesh, opaque.terrain, opaque.tilemap, true, prepassPip, instanceView, lodView);
             }
         }
@@ -11394,7 +12444,7 @@ void RenderSystem::draw(){
         if (skys->size() > 0){
             SkyComponent& sky = skys->getComponentFromIndex(0);
             Entity entity = skys->getEntity(0);
-            if (sky.visible){
+            if (sky.visible && !samplesTarget(currentTarget, sky.shaderTextures, sky.shaderRender.get())){
                 if (hasMultipleCameras || hasReflectionProbes){
                     updateSkyViewProjection(sky, camera);
                 }
@@ -11424,6 +12474,57 @@ void RenderSystem::draw(){
             }
         }
 
+        // the scene copy; SSR and the underwater fade replace the pass
+        CameraRender* passRender = &camera.render;
+        bool sceneCopied = false;
+        auto takeSceneCopy = [&](){
+            sceneCopied = true;
+            flushSpriteBatch();
+            // ended first, passes can't nest
+            camera.render.endRenderPass();
+            const bool copied = ensureSceneCopyFramebuffer(colorTarget->getWidth(), colorTarget->getHeight());
+            if (copied){
+                if (useSSR){
+                    renderSSR(camera, &sceneCopyFramebuffer.getRender());
+                }else{
+                    renderSceneCopy(colorTarget);
+                }
+
+                // centered view rects, equal gaps above and below
+                const float copyWidth = (float)colorTarget->getWidth();
+                const float copyHeight = (float)colorTarget->getHeight();
+                currentSceneCopy = &sceneCopyFramebuffer.getRender().getColorTexture();
+                currentSceneCopyRect = Vector4(colorPassViewport.getX() / copyWidth, colorPassViewport.getY() / copyHeight,
+                        colorPassViewport.getWidth() / copyWidth, colorPassViewport.getHeight() / copyHeight);
+                effectView.sceneRect = currentSceneCopyRect;
+            }
+
+            passRender = &resumePassRender;
+            // kept for another copy between scene readers
+            resumePassRender.setStoreDepth(passWaters.size() > 1 || (!passWaters.empty() && sceneColorMeshes));
+            resumePassRender.startRenderPass(&colorTarget->getRender());
+            resumePassRender.applyViewport(colorPassViewport);
+            if (copied){
+                if (currentUnderwater){
+                    drawUnderwater(*currentUnderwater, camera, cameraTransform);
+                }else if (useSSR){
+                    drawBlit(&sceneCopyFramebuffer.getRender().getColorTexture(), PIP_RTT_NODEPTH, false);
+                }
+            }
+        };
+
+        // a new copy for what was drawn after the last one
+        bool copyOutdated = false;
+        bool waterSinceCopy = false;
+        auto refreshSceneCopy = [&](){
+            resumePassRender.endRenderPass();
+            renderSceneCopy(colorTarget);
+            resumePassRender.startRenderPass(&colorTarget->getRender());
+            resumePassRender.applyViewport(colorPassViewport);
+            copyOutdated = false;
+            waterSinceCopy = false;
+        };
+
         // in transform order, the order the batch keeps
         const bool drawSettled = !distanceSort && !depthPrepass && passWaters.empty();
 
@@ -11433,7 +12534,7 @@ void RenderSystem::draw(){
 
             const int settled = drawSettled ? settledIndex(entity) : -1;
             if (settled >= 0){
-                if (transform.visible){
+                if (transform.visibleInHierarchy){
                     drawSettledSprite(settled, i);
                 }
                 continue;
@@ -11511,7 +12612,7 @@ void RenderSystem::draw(){
             if (signature.test(scene->getComponentId<MeshComponent>())){
                 MeshComponent& mesh = scene->getComponent<MeshComponent>(entity);
 
-                if (transform.visible && !samplesCameraTarget(camera, mesh)){
+                if (transform.visibleInHierarchy){
 
                     // Per-camera transparent-instance sorting is intentionally NOT done
                     // here: the instance buffer is shared across all cameras and sokol
@@ -11539,6 +12640,9 @@ void RenderSystem::draw(){
                     if (mesh.transparent && !passWaters.empty() && !isBehindWater(passWaters, mesh.worldAABB)){
                         afterWaterRenders.push_back({TransparentRenderType::MESH, entity, &mesh, nullptr, instmesh, terrain, tilemap, &transform, transform.distanceToCamera});
                     }else{
+                        if (mesh.readsSceneColor && copyScene && !sceneCopied){
+                            takeSceneCopy();
+                        }
                         drawMesh(entity, mesh, transform, camera, cameraTransform, colorPip, instmesh, terrain, tilemap, terrainView, instanceView, lodView);
                     }
                 }
@@ -11550,7 +12654,7 @@ void RenderSystem::draw(){
                 if (signature.test(scene->getComponentId<TextComponent>())){
                     isText = true;
                 }
-                if (transform.visible && !samplesCameraTarget(camera, ui.texture))
+                if (transform.visibleInHierarchy && !samplesTarget(currentTarget, ui.texture) && !samplesTarget(currentTarget, ui.shaderTextures, ui.shaderRender.get()))
                     drawUI(ui, transform, colorPip);
 
             }else if (signature.test(scene->getComponentId<PointsComponent>())){
@@ -11560,7 +12664,7 @@ void RenderSystem::draw(){
                 // shared across all cameras and sokol only allows one sg_update_buffer per
                 // buffer per frame (VALIDATE_UPDATEBUF_ONCE). Every camera reuses the main
                 // camera's ordering computed in update().
-                if (transform.visible && !samplesCameraTarget(camera, points.texture)){
+                if (transform.visibleInHierarchy && !samplesTarget(currentTarget, points.texture) && !samplesTarget(currentTarget, points.shaderTextures, points.shaderRender.get())){
                     if (!points.transparent){
                         drawPoints(points, transform, camera, cameraTransform, colorPip);
                     }else{
@@ -11580,7 +12684,7 @@ void RenderSystem::draw(){
             }else if (signature.test(scene->getComponentId<LinesComponent>())){
                 LinesComponent& lines = scene->getComponent<LinesComponent>(entity);
 
-                if (transform.visible)
+                if (transform.visibleInHierarchy && !samplesTarget(currentTarget, lines.shaderTextures, lines.shaderRender.get()))
                     drawLines(lines, transform, cameraTransform, colorPip);
 
             }
@@ -11593,8 +12697,19 @@ void RenderSystem::draw(){
             }
         }
 
+        // drawn after the copy a mesh took
+        copyOutdated = currentSceneCopy != NULL;
+
         auto drawTransparent = [&](const TransparentRenderData& renderData){
             if (renderData.type == TransparentRenderType::MESH){
+                // scene readers share a copy, renewed after a water
+                if (renderData.mesh->readsSceneColor && copyScene){
+                    if (!sceneCopied){
+                        takeSceneCopy();
+                    }else if (waterSinceCopy){
+                        refreshSceneCopy();
+                    }
+                }
                 drawMesh(renderData.entity, *renderData.mesh, *renderData.transform, camera, cameraTransform, colorPip, renderData.instmesh, renderData.terrain, renderData.tilemap, terrainView, instanceView, lodView);
             }else if (renderData.type == TransparentRenderType::POINTS){
                 drawPoints(*renderData.points, *renderData.transform, camera, cameraTransform, colorPip);
@@ -11605,43 +12720,11 @@ void RenderSystem::draw(){
         while (!behindWaterRenders.empty()){
             drawTransparent(behindWaterRenders.top());
             behindWaterRenders.pop();
+            copyOutdated = currentSceneCopy != NULL;
         }
 
-        // the scene copy: an SSR composite or the underwater fade replace the pass content,
-        // a plain copy keeps it
-        CameraRender* passRender = &camera.render;
-        if (copyScene){
-            flushSpriteBatch();
-            // ended first: creating the copy framebuffer runs a clear pass, and passes can't nest
-            camera.render.endRenderPass();
-            const bool copied = ensureSceneCopyFramebuffer(colorTarget->getWidth(), colorTarget->getHeight());
-            if (copied){
-                if (useSSR){
-                    renderSSR(camera, &sceneCopyFramebuffer.getRender());
-                }else{
-                    renderSceneCopy(colorTarget);
-                }
-
-                // view rects are centered, so the gap above the view matches the one below
-                const float copyWidth = (float)colorTarget->getWidth();
-                const float copyHeight = (float)colorTarget->getHeight();
-                currentSceneCopy = &sceneCopyFramebuffer.getRender().getColorTexture();
-                currentSceneCopyRect = Vector4(colorPassViewport.getX() / copyWidth, colorPassViewport.getY() / copyHeight,
-                        colorPassViewport.getWidth() / copyWidth, colorPassViewport.getHeight() / copyHeight);
-            }
-
-            passRender = &resumePassRender;
-            // kept for another copy between overlapping waters
-            resumePassRender.setStoreDepth(passWaters.size() > 1);
-            resumePassRender.startRenderPass(&colorTarget->getRender());
-            resumePassRender.applyViewport(colorPassViewport);
-            if (copied){
-                if (currentUnderwater){
-                    drawUnderwater(*currentUnderwater, camera, cameraTransform);
-                }else if (useSSR){
-                    drawBlit(&sceneCopyFramebuffer.getRender().getColorTexture(), PIP_RTT_NODEPTH, false);
-                }
-            }
+        if (copyScene && !sceneCopied){
+            takeSceneCopy();
         }
 
         //---------Draw water----------
@@ -11650,17 +12733,13 @@ void RenderSystem::draw(){
         std::sort(passWaters.begin(), passWaters.end(), [eyeY](const WaterRenderData& a, const WaterRenderData& b){
             return std::abs(eyeY - a.transform->worldPosition.y) > std::abs(eyeY - b.transform->worldPosition.y);
         });
-        bool copyOutdated = false;
         for (const WaterRenderData& waterData : passWaters){
             if (copyOutdated && waterData.water->refraction){
-                resumePassRender.endRenderPass();
-                renderSceneCopy(colorTarget);
-                resumePassRender.startRenderPass(&colorTarget->getRender());
-                resumePassRender.applyViewport(colorPassViewport);
-                copyOutdated = false;
+                refreshSceneCopy();
             }
             if (drawWater(waterData.entity, *waterData.water, *waterData.transform, camera, cameraTransform, colorPip, isMainCamera) && currentSceneCopy){
                 copyOutdated = true;
+                waterSinceCopy = true;
             }
         }
 
@@ -11682,8 +12761,10 @@ void RenderSystem::draw(){
         // copy it was composited already, and only the finished pass is left to present.
         if (useSSR){
             if (currentSceneCopy){
+                // letterboxed into the swapchain or the engine framebuffer
                 const Rect viewport = Engine::getViewRect();
-                renderBlit(&sceneColorFramebuffer.getRender().getColorTexture(), ssrDestination, ssrDestination ? nullptr : &viewport);
+                const bool toView = !ssrDestination || (Engine::getFramebuffer() && ssrDestination == &Engine::getFramebuffer()->getRender());
+                renderBlit(&sceneColorFramebuffer.getRender().getColorTexture(), ssrDestination, toView ? &viewport : nullptr);
             }else{
                 renderSSR(camera, ssrDestination);
             }
@@ -11691,12 +12772,12 @@ void RenderSystem::draw(){
 
         if (useSceneTarget){
             const Rect viewport = Engine::getViewRect();
-            renderBlit(&sceneColorFramebuffer.getRender().getColorTexture(), nullptr, &viewport);
+            renderBlit(&swapchainRedirect->getRender().getColorTexture(), nullptr, &viewport);
         }
 
         // buffer 0 now holds the scene color (or the SSR composite)
         if (usePostProcess){
-            renderPostProcess(postDestination);
+            renderPostProcess(postDestination, useBloom, useToneMapping);
         }
 
         // Fixed game resolution: upscale the offscreen scene color to the view
@@ -11708,6 +12789,7 @@ void RenderSystem::draw(){
 
     }
     fs_lighting = mainLighting;
+    currentTarget = NULL;
 
     // waves move after drawing, so Water::getHeight in the next update matches the next draw
     advanceWaters();

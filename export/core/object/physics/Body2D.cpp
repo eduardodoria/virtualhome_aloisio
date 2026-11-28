@@ -43,6 +43,55 @@ Vector2 getB2ToVector2(b2Vec2 vec2){
     return Vector2(vec2.x, vec2.y);
 }
 
+// calls fn for a shape's Box2D shapes: its own, or one per box of a tilemap source
+template<typename F>
+static void forEachBox2DShape(const Shape2D& shape, F fn){
+    if (b2Shape_IsValid(shape.shape)){
+        fn(shape.shape);
+    }
+    for (b2ShapeId tileShape : shape.tileShapes){
+        if (b2Shape_IsValid(tileShape)){
+            fn(tileShape);
+        }
+    }
+}
+
+// bodies sleeping on the shape wake up to feel the new material
+static void wakeContacts(b2BodyId bodyId){
+    if (b2Body_GetType(bodyId) == b2_dynamicBody){
+        b2Body_SetAwake(bodyId, true);
+        return;
+    }
+
+    std::vector<b2ContactData> contacts(b2Body_GetContactCapacity(bodyId));
+    int count = b2Body_GetContactData(bodyId, contacts.data(), (int)contacts.size());
+    for (int i = 0; i < count; i++){
+        b2BodyId other = b2Shape_GetBody(contacts[i].shapeIdA);
+        if (B2_ID_EQUALS(other, bodyId)){
+            other = b2Shape_GetBody(contacts[i].shapeIdB);
+        }
+        b2Body_SetAwake(other, true);
+    }
+}
+
+// a chain has one material for all its segments
+template<typename F>
+static void changeSurfaceMaterial(b2BodyId bodyId, const Shape2D& shape, F change){
+    forEachBox2DShape(shape, [&](b2ShapeId shapeId){
+        b2SurfaceMaterial material = b2Shape_GetSurfaceMaterial(shapeId);
+        change(material);
+        b2Shape_SetSurfaceMaterial(shapeId, &material);
+    });
+    if (b2Chain_IsValid(shape.chain)){
+        b2SurfaceMaterial material = b2Chain_GetSurfaceMaterial(shape.chain, 0);
+        change(material);
+        b2Chain_SetAllSurfaceMaterials(shape.chain, &material);
+    }
+    if (b2Body_IsValid(bodyId)){
+        wakeContacts(bodyId);
+    }
+}
+
 static int appendShape2D(Body2DComponent& body){
     if (!body.shapes.validIndex(body.numShapes)){
         Log::error("Cannot add more shapes in this body");
@@ -77,9 +126,32 @@ Body2D& Body2D::operator=(const Body2D& rhs){
 
 void Body2D::checkBody(const Body2DComponent& body) const{
     if (!b2Body_IsValid(body.body)){
-        Log::error("Body2D is not loaded");
-        throw std::runtime_error("Body2D is not loaded");
+        // a script's init runs before the scene's first load
+        scene->getSystem<PhysicsSystem>()->loadAndPlaceBody2D(entity);
+
+        if (!b2Body_IsValid(body.body)){
+            Log::error("Body2D is not loaded");
+            throw std::runtime_error("Body2D is not loaded");
+        }
     }
+}
+
+// Box2D locks the world during a step, so a body in it can only be read
+bool Body2D::refuseBodyChange() const{
+    if (scene->getSystem<PhysicsSystem>()->isSteppingWorld2D()){
+        Log::error("Cannot change a 2D body while the physics world is stepping");
+        return true;
+    }
+    return false;
+}
+
+// The component already has the new value, the shapes' reload after the step applies it
+bool Body2D::deferShapeChange(Body2DComponent& body) const{
+    if (scene->getSystem<PhysicsSystem>()->isSteppingWorld2D()){
+        body.needUpdateShapes = true;
+        return true;
+    }
+    return false;
 }
 
 b2BodyId Body2D::getBox2DBody() const{
@@ -282,6 +354,18 @@ int Body2D::createChainShape(std::vector<Vector2> vertices, bool loop){
     return index;
 }
 
+int Body2D::createTilemapShape(){
+    Body2DComponent& body = getComponent<Body2DComponent>();
+    int index = appendShape2D(body);
+    if (index < 0) return index;
+
+    Shape2D& shape = body.shapes[index];
+    shape.type = Shape2DType::POLYGON;
+    shape.source = Shape2DSource::ENTITY_TILEMAP;
+
+    return index;
+}
+
 void Body2D::removeAllShapes(){
     Body2DComponent& body = getComponent<Body2DComponent>();
     body.numShapes = 0;
@@ -294,6 +378,11 @@ std::vector<Contact2D> Body2D::getBodyContacts(){
     checkBody(body);
 
     std::vector<Contact2D> contacts;
+
+    if (scene->getSystem<PhysicsSystem>()->isSteppingWorld2D()){
+        Log::error("Cannot read 2D contacts while the physics world is stepping");
+        return contacts;
+    }
 
     int bodyContactCapacity = b2Body_GetContactCapacity(body.body);
     if (bodyContactCapacity == 0) return contacts;
@@ -310,20 +399,30 @@ std::vector<Contact2D> Body2D::getBodyContacts(){
 std::vector<Contact2D> Body2D::getShapeContacts(size_t index){
     Body2DComponent& body = getComponent<Body2DComponent>();
 
+    checkBody(body);
+
     std::vector<Contact2D> contacts;
 
-    if (index >= 0 && index < body.numShapes && body.shapes[index].type != Shape2DType::CHAIN){
-        int shapeContactCapacity = b2Shape_GetContactCapacity(body.shapes[index].shape);
-        if (shapeContactCapacity == 0) return contacts;
+    if (scene->getSystem<PhysicsSystem>()->isSteppingWorld2D()){
+        Log::error("Cannot read 2D contacts while the physics world is stepping");
+        return contacts;
+    }
+
+    if (index >= body.numShapes || body.shapes[index].type == Shape2DType::CHAIN){
+        Log::error("Cannot find shape %i of body", index);
+        return contacts;
+    }
+
+    forEachBox2DShape(body.shapes[index], [&](b2ShapeId shapeId){
+        int shapeContactCapacity = b2Shape_GetContactCapacity(shapeId);
+        if (shapeContactCapacity == 0) return;
         std::vector<b2ContactData> contactData(shapeContactCapacity);
-        int shapeContactCount = b2Shape_GetContactData(body.shapes[index].shape, &contactData.front(), shapeContactCapacity);
+        int shapeContactCount = b2Shape_GetContactData(shapeId, &contactData.front(), shapeContactCapacity);
 
         for (int i = 0; i < shapeContactCount; ++i){
             contacts.push_back(Contact2D(scene, contactData[i]));
         }
-    }else{
-        Log::error("Cannot find shape %i of body", index);
-    }
+    });
 
     return contacts;
 }
@@ -357,15 +456,27 @@ void Body2D::setShapeRestitution(float restitution){
     setShapeRestitution(0, restitution);
 }
 
+void Body2D::setShapeRollingResistance(float rollingResistance){
+    setShapeRollingResistance(0, rollingResistance);
+}
+
+void Body2D::setShapeTangentSpeed(float tangentSpeed){
+    setShapeTangentSpeed(0, tangentSpeed);
+}
+
 void Body2D::setShapeDensity(size_t index, float density){
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].density = density;
+        if (deferShapeChange(body)) return;
+
         if (body.shapes[index].type == Shape2DType::CHAIN){
             Log::error("Cannot set density of chain shape %i", index);
-        }else if (b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_SetDensity(body.shapes[index].shape, density, true);
+        }else{
+            forEachBox2DShape(body.shapes[index], [&](b2ShapeId shapeId){
+                b2Shape_SetDensity(shapeId, density, true);
+            });
         }
     }else{
         Log::error("Cannot find shape %i of body", index);
@@ -377,11 +488,11 @@ void Body2D::setShapeFriction(size_t index, float friction){
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].friction = friction;
-        if (body.shapes[index].type != Shape2DType::CHAIN && b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_SetFriction(body.shapes[index].shape, friction);
-        }else if (b2Chain_IsValid(body.shapes[index].chain)){
-            b2Chain_SetFriction(body.shapes[index].chain, friction);
-        }
+        if (deferShapeChange(body)) return;
+
+        changeSurfaceMaterial(body.body, body.shapes[index], [&](b2SurfaceMaterial& material){
+            material.friction = friction;
+        });
     }else{
         Log::error("Cannot find shape %i of body", index);
     }
@@ -392,11 +503,42 @@ void Body2D::setShapeRestitution(size_t index, float restitution){
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].restitution = restitution;
-        if (body.shapes[index].type != Shape2DType::CHAIN && b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_SetRestitution(body.shapes[index].shape, restitution);
-        }else if (b2Chain_IsValid(body.shapes[index].chain)){
-            b2Chain_SetRestitution(body.shapes[index].chain, restitution);
-        }
+        if (deferShapeChange(body)) return;
+
+        changeSurfaceMaterial(body.body, body.shapes[index], [&](b2SurfaceMaterial& material){
+            material.restitution = restitution;
+        });
+    }else{
+        Log::error("Cannot find shape %i of body", index);
+    }
+}
+
+void Body2D::setShapeRollingResistance(size_t index, float rollingResistance){
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    if (index >= 0 && index < body.numShapes){
+        body.shapes[index].rollingResistance = rollingResistance;
+        if (deferShapeChange(body)) return;
+
+        changeSurfaceMaterial(body.body, body.shapes[index], [&](b2SurfaceMaterial& material){
+            material.rollingResistance = rollingResistance;
+        });
+    }else{
+        Log::error("Cannot find shape %i of body", index);
+    }
+}
+
+void Body2D::setShapeTangentSpeed(size_t index, float tangentSpeed){
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    if (index >= 0 && index < body.numShapes){
+        body.shapes[index].tangentSpeed = tangentSpeed;
+        if (deferShapeChange(body)) return;
+
+        float pointsToMeterScale = getPointsToMeterScale();
+        changeSurfaceMaterial(body.body, body.shapes[index], [&](b2SurfaceMaterial& material){
+            material.tangentSpeed = tangentSpeed / pointsToMeterScale;
+        });
     }else{
         Log::error("Cannot find shape %i of body", index);
     }
@@ -459,10 +601,14 @@ void Body2D::setShapeEnableHitEvents(size_t index, bool hitEvents){
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].enableHitEvents = hitEvents;
+        if (deferShapeChange(body)) return;
+
         if (body.shapes[index].type == Shape2DType::CHAIN){
             Log::error("Cannot set hit events of chain shape %i", index);
-        }else if (b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_EnableHitEvents(body.shapes[index].shape, hitEvents);
+        }else{
+            forEachBox2DShape(body.shapes[index], [&](b2ShapeId shapeId){
+                b2Shape_EnableHitEvents(shapeId, hitEvents);
+            });
         }
     }else{
         Log::error("Cannot find shape %i of body", index);
@@ -474,10 +620,14 @@ void Body2D::setShapeContactEvents(size_t index, bool contactEvents){
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].contactEvents = contactEvents;
+        if (deferShapeChange(body)) return;
+
         if (body.shapes[index].type == Shape2DType::CHAIN){
             Log::error("Cannot set shape contact events of chain shape %i", index);
-        }else if (b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_EnableContactEvents(body.shapes[index].shape, contactEvents);
+        }else{
+            forEachBox2DShape(body.shapes[index], [&](b2ShapeId shapeId){
+                b2Shape_EnableContactEvents(shapeId, contactEvents);
+            });
         }
     }else{
         Log::error("Cannot find shape %i of body", index);
@@ -488,11 +638,11 @@ void Body2D::setShapePreSolveEvents(size_t index, bool preSolveEvent){
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     if (index >= 0 && index < body.numShapes){
-        body.shapes[index].preSolveEvents = preSolveEvent;
         if (body.shapes[index].type == Shape2DType::CHAIN){
             Log::error("Cannot set presolve events of chain shape %i", index);
-        }else if (b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_EnablePreSolveEvents(body.shapes[index].shape, preSolveEvent);
+        }else{
+            // read by the pre-solve callback, so it works at once, also during the step
+            body.shapes[index].preSolveEvents = preSolveEvent;
         }
     }else{
         Log::error("Cannot find shape %i of body", index);
@@ -504,10 +654,14 @@ void Body2D::setShapeSensorEvents(size_t index, bool sensorEvents){
 
     if (index >= 0 && index < body.numShapes){
         body.shapes[index].sensorEvents = sensorEvents;
+        if (deferShapeChange(body)) return;
+
         if (body.shapes[index].type == Shape2DType::CHAIN){
             Log::error("Cannot set sensor events of chain shape %i", index);
-        }else if (b2Shape_IsValid(body.shapes[index].shape)){
-            b2Shape_EnableSensorEvents(body.shapes[index].shape, sensorEvents || body.shapes[index].sensor);
+        }else{
+            forEachBox2DShape(body.shapes[index], [&](b2ShapeId shapeId){
+                b2Shape_EnableSensorEvents(shapeId, sensorEvents || body.shapes[index].sensor);
+            });
         }
     }else{
         Log::error("Cannot find shape %i of body", index);
@@ -525,6 +679,14 @@ float Body2D::getShapeFriction() const{
 
 float Body2D::getShapeRestitution() const{
     return getShapeRestitution(0);
+}
+
+float Body2D::getShapeRollingResistance() const{
+    return getShapeRollingResistance(0);
+}
+
+float Body2D::getShapeTangentSpeed() const{
+    return getShapeTangentSpeed(0);
 }
 
 
@@ -562,6 +724,30 @@ float Body2D::getShapeRestitution(size_t index) const{
     }
 
     return -1;
+}
+
+float Body2D::getShapeRollingResistance(size_t index) const{
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    if (index >= 0 && index < body.numShapes){
+        return body.shapes[index].rollingResistance;
+    }else{
+        Log::error("Cannot find shape %i of body", index);
+    }
+
+    return -1;
+}
+
+float Body2D::getShapeTangentSpeed(size_t index) const{
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    if (index >= 0 && index < body.numShapes){
+        return body.shapes[index].tangentSpeed;
+    }else{
+        Log::error("Cannot find shape %i of body", index);
+    }
+
+    return 0;
 }
 
 bool Body2D::isShapeEnableHitEvents() const{
@@ -639,6 +825,8 @@ Vector2 Body2D::getPosition() const{
 }
 
 void Body2D::setPosition(Vector2 position){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
     float pointsToMeterScale = getPointsToMeterScale();
 
@@ -660,6 +848,8 @@ float Body2D::getAngle() const{
 }
 
 void Body2D::setAngle(float angle){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -672,6 +862,8 @@ void Body2D::setAngle(float angle){
 }
 
 void Body2D::setLinearVelocity(Vector2 linearVelocity){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
     float pointsToMeterScale = getPointsToMeterScale();
 
@@ -681,6 +873,8 @@ void Body2D::setLinearVelocity(Vector2 linearVelocity){
 }
 
 void Body2D::setAngularVelocity(float angularVelocity){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -688,6 +882,8 @@ void Body2D::setAngularVelocity(float angularVelocity){
 }
 
 void Body2D::setLinearDamping(float linearDamping){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -695,6 +891,8 @@ void Body2D::setLinearDamping(float linearDamping){
 }
 
 void Body2D::setAngularDamping(float angularDamping){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -702,13 +900,17 @@ void Body2D::setAngularDamping(float angularDamping){
 }
 
 void Body2D::setEnableSleep(bool enableSleep){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
-    b2Body_EnableSleep(body.body, enableSleep);
+    b2Body_EnableSleeping(body.body, enableSleep);
 }
 
 void Body2D::setAwake(bool awake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -716,13 +918,28 @@ void Body2D::setAwake(bool awake){
 }
 
 void Body2D::setFixedRotation(bool fixedRotation){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
-    b2Body_SetFixedRotation(body.body, fixedRotation);
+    b2MotionLocks locks = b2Body_GetMotionLocks(body.body);
+    locks.angularZ = fixedRotation;
+    b2Body_SetMotionLocks(body.body, locks);
+}
+
+void Body2D::setMotionLocks(bool linearX, bool linearY, bool angularZ){
+    if (refuseBodyChange()) return;
+
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    checkBody(body);
+    b2Body_SetMotionLocks(body.body, {linearX, linearY, angularZ});
 }
 
 void Body2D::setBullet(bool bullet){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -733,12 +950,16 @@ void Body2D::setType(BodyType type){
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     if (b2Body_IsValid(body.body)){
+        if (refuseBodyChange()) return;
+
         b2Body_SetType(body.body, getBodyTypeToB2(type));
     }
     body.type = type;
 }
 
 void Body2D::setEnabled(bool enabled){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -750,6 +971,8 @@ void Body2D::setEnabled(bool enabled){
 }
 
 void Body2D::setGravityScale(float gravityScale){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -791,7 +1014,7 @@ bool Body2D::isEnableSleep() const{
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
-    return b2Body_IsSleepEnabled(body.body);
+    return b2Body_IsSleepingEnabled(body.body);
 }
 
 bool Body2D::isAwake() const{
@@ -805,7 +1028,21 @@ bool Body2D::isFixedRotation() const{
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
-    return b2Body_IsFixedRotation(body.body);
+    return b2Body_GetMotionLocks(body.body).angularZ;
+}
+
+bool Body2D::isLinearXLocked() const{
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    checkBody(body);
+    return b2Body_GetMotionLocks(body.body).linearX;
+}
+
+bool Body2D::isLinearYLocked() const{
+    Body2DComponent& body = getComponent<Body2DComponent>();
+
+    checkBody(body);
+    return b2Body_GetMotionLocks(body.body).linearY;
 }
 
 bool Body2D::isBullet() const{
@@ -848,14 +1085,15 @@ void Body2D::setBitsFilter(size_t shapeIndex, uint16_t categoryBits, uint16_t ma
     if (body.shapes.validIndex(shapeIndex)){
         body.shapes[shapeIndex].categoryBits = categoryBits;
         body.shapes[shapeIndex].maskBits = maskBits;
+        if (deferShapeChange(body)) return;
 
-        if (b2Shape_IsValid(body.shapes[shapeIndex].shape)){
-            b2Filter filter = b2Shape_GetFilter(body.shapes[shapeIndex].shape);
+        forEachBox2DShape(body.shapes[shapeIndex], [&](b2ShapeId shapeId){
+            b2Filter filter = b2Shape_GetFilter(shapeId);
             filter.categoryBits = categoryBits;
             filter.maskBits = maskBits;
 
-            b2Shape_SetFilter(body.shapes[shapeIndex].shape, filter);
-        }
+            b2Shape_SetFilter(shapeId, filter);
+        });
     }else{
         Log::error("Cannot find shape %i of body", shapeIndex);
     }
@@ -878,13 +1116,15 @@ void Body2D::setCategoryBitsFilter(size_t shapeIndex, uint16_t categoryBits){
 
     if (body.shapes.validIndex(shapeIndex)){
         body.shapes[shapeIndex].categoryBits = categoryBits;
-        if (b2Shape_IsValid(body.shapes[shapeIndex].shape)){
-            b2Filter filter = b2Shape_GetFilter(body.shapes[shapeIndex].shape);
+        if (deferShapeChange(body)) return;
+
+        forEachBox2DShape(body.shapes[shapeIndex], [&](b2ShapeId shapeId){
+            b2Filter filter = b2Shape_GetFilter(shapeId);
 
             filter.categoryBits = categoryBits;
 
-            b2Shape_SetFilter(body.shapes[shapeIndex].shape, filter);
-        }
+            b2Shape_SetFilter(shapeId, filter);
+        });
     }else{
         Log::error("Cannot find shape %i of body", shapeIndex);
     }
@@ -895,13 +1135,15 @@ void Body2D::setMaskBitsFilter(size_t shapeIndex, uint16_t maskBits){
     
     if (body.shapes.validIndex(shapeIndex)){
         body.shapes[shapeIndex].maskBits = maskBits;
-        if (b2Shape_IsValid(body.shapes[shapeIndex].shape)){
-            b2Filter filter = b2Shape_GetFilter(body.shapes[shapeIndex].shape);
+        if (deferShapeChange(body)) return;
+
+        forEachBox2DShape(body.shapes[shapeIndex], [&](b2ShapeId shapeId){
+            b2Filter filter = b2Shape_GetFilter(shapeId);
 
             filter.maskBits = maskBits;
 
-            b2Shape_SetFilter(body.shapes[shapeIndex].shape, filter);
-        }
+            b2Shape_SetFilter(shapeId, filter);
+        });
     }else{
         Log::error("Cannot find shape %i of body", shapeIndex);
     }
@@ -912,13 +1154,15 @@ void Body2D::setGroupIndexFilter(size_t shapeIndex, int16_t groupIndex){
     
     if (body.shapes.validIndex(shapeIndex)){
         body.shapes[shapeIndex].groupIndex = groupIndex;
-        if (b2Shape_IsValid(body.shapes[shapeIndex].shape)){
-            b2Filter filter = b2Shape_GetFilter(body.shapes[shapeIndex].shape);
+        if (deferShapeChange(body)) return;
+
+        forEachBox2DShape(body.shapes[shapeIndex], [&](b2ShapeId shapeId){
+            b2Filter filter = b2Shape_GetFilter(shapeId);
 
             filter.groupIndex = groupIndex;
 
-            b2Shape_SetFilter(body.shapes[shapeIndex].shape, filter);
-        }
+            b2Shape_SetFilter(shapeId, filter);
+        });
     }else{
         Log::error("Cannot find shape %i of body", shapeIndex);
     }
@@ -987,13 +1231,17 @@ float Body2D::getRotationalInertia() const{
 }
 
 void Body2D::applyMassFromShapes(){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
-    b2Body_ApplyMassFromShapes(body.body);
+    b2Body_UpdateMassFromShapes(body.body);
 }
 
 void Body2D::applyForce(const Vector2& force, const Vector2& point, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
     float pointsToMeterScale = getPointsToMeterScale();
 
@@ -1002,6 +1250,8 @@ void Body2D::applyForce(const Vector2& force, const Vector2& point, bool wake){
 }
 
 void Body2D::applyForceToCenter(const Vector2& force, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -1009,6 +1259,8 @@ void Body2D::applyForceToCenter(const Vector2& force, bool wake){
 }
 
 void Body2D::applyTorque(float torque, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -1016,6 +1268,8 @@ void Body2D::applyTorque(float torque, bool wake){
 }
 
 void Body2D::applyLinearImpulse(const Vector2& impulse, const Vector2& point, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
     float pointsToMeterScale = getPointsToMeterScale();
 
@@ -1024,6 +1278,8 @@ void Body2D::applyLinearImpulse(const Vector2& impulse, const Vector2& point, bo
 }
 
 void Body2D::applyLinearImpulseToCenter(const Vector2& impulse, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);
@@ -1031,6 +1287,8 @@ void Body2D::applyLinearImpulseToCenter(const Vector2& impulse, bool wake){
 }
 
 void Body2D::applyAngularImpulse(float impulse, bool wake){
+    if (refuseBodyChange()) return;
+
     Body2DComponent& body = getComponent<Body2DComponent>();
 
     checkBody(body);

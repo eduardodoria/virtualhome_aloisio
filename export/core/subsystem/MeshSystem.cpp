@@ -264,6 +264,9 @@ void MeshSystem::applySubmeshOverride(const Submesh& saved, Submesh& submesh) {
     if (fields & SubmeshOverride_EmissiveFactor)  material.emissiveFactor  = savedMaterial.emissiveFactor;
     if (fields & SubmeshOverride_AlphaMode)       material.alphaMode       = savedMaterial.alphaMode;
     if (fields & SubmeshOverride_MaterialName)    material.name            = savedMaterial.name;
+    if (fields & SubmeshOverride_Shader)          material.shader          = savedMaterial.shader;
+    if (fields & SubmeshOverride_ShaderUniforms)  material.shaderUniforms  = savedMaterial.shaderUniforms;
+    if (fields & SubmeshOverride_ShaderTextures)  material.shaderTextures  = savedMaterial.shaderTextures;
 
     if (fields & SubmeshOverride_BaseColorTexture) {
         material.baseColorTexture = savedMaterial.baseColorTexture;
@@ -295,9 +298,15 @@ void MeshSystem::applySubmeshOverride(const Submesh& saved, Submesh& submesh) {
 }
 
 static MeshSystem::MeshSettings getMeshSettings(const MeshComponent& mesh) {
-    return {mesh.receiveLights, mesh.receiveIBL, mesh.castShadows, mesh.receiveShadows, mesh.shadowsBillboard,
+    MeshSystem::MeshSettings settings = {mesh.receiveLights, mesh.receiveIBL, mesh.castShadows, mesh.receiveShadows, mesh.shadowsBillboard,
             mesh.renderInReflectionProbes, mesh.transparent, mesh.autoTransparency, mesh.lodEnabled, mesh.lodBias,
-            mesh.customShader, mesh.customDepthShader, mesh.shaderUniforms};
+            mesh.vertexOffsetMax, {}};
+    // a mesh not built yet holds what it was given in its first material
+    for (unsigned int i = 0; i < std::max(mesh.numSubmeshes, 1u); i++){
+        const Material& material = mesh.submeshes[i].material;
+        settings.shaders.push_back({material.shader, material.shaderUniforms, material.shaderTextures});
+    }
+    return settings;
 }
 
 static void setMeshSettings(const MeshSystem::MeshSettings& settings, MeshComponent& mesh) {
@@ -311,9 +320,33 @@ static void setMeshSettings(const MeshSystem::MeshSettings& settings, MeshCompon
     mesh.autoTransparency = settings.autoTransparency;
     mesh.lodEnabled = settings.lodEnabled;
     mesh.lodBias = settings.lodBias;
-    mesh.customShader = settings.customShader;
-    mesh.customDepthShader = settings.customDepthShader;
-    mesh.shaderUniforms = settings.shaderUniforms;
+    mesh.vertexOffsetMax = settings.vertexOffsetMax;
+    // shader settings given before loading, per material
+    const bool each = settings.shaders.size() == mesh.numSubmeshes;
+    bool shared = !settings.shaders.empty();
+    for (size_t i = 1; i < settings.shaders.size(); i++){
+        shared = shared && settings.shaders[i].shader == settings.shaders[0].shader;
+    }
+    if (!each && !shared)
+        return;
+    for (unsigned int i = 0; i < mesh.numSubmeshes; i++){
+        Material& material = mesh.submeshes[i].material;
+        const MeshSystem::MeshSettings::MaterialShader& saved = settings.shaders[each ? i : 0];
+        if (saved.shader.empty() && saved.shaderUniforms.empty() && saved.shaderTextures.empty())
+            continue;
+        if (material.shader.empty())
+            material.shader = saved.shader;
+        // values only with the shader they were set for
+        if (material.shader != saved.shader)
+            continue;
+        if (material.shaderUniforms.empty())
+            material.shaderUniforms = saved.shaderUniforms;
+        if (material.shaderTextures.empty())
+            material.shaderTextures = saved.shaderTextures;
+        mesh.submeshes[i].needUpdateTexture = true;
+        mesh.needUpdateShaderUniforms = true;
+        mesh.needReload = true;
+    }
 }
 
 MeshSystem::MeshSettingsByNode MeshSystem::collectMeshSettings(Entity entity, const ModelComponent& model, const std::string& filename) const {
@@ -406,6 +439,75 @@ std::vector<std::pair<MeshComponent*, int>> MeshSystem::findMorphTargets(Entity 
     return targets;
 }
 
+// the quad spans (-pivot) to (size - pivot) in local space
+static Vector2 getSpritePivot(PivotPreset preset, float width, float height, bool uiCamera){
+    Vector2 pivotPos = Vector2(0, 0);
+
+    if (preset == PivotPreset::BOTTOM_RIGHT){
+        pivotPos.x = width;
+    }else if (preset == PivotPreset::TOP_RIGHT){
+        pivotPos.x = width;
+        pivotPos.y = height;
+    }else if (preset == PivotPreset::TOP_LEFT){
+        pivotPos.y = height;
+    }else if (preset == PivotPreset::TOP_CENTER){
+        pivotPos.x = width / 2.0;
+        pivotPos.y = height;
+    }else if (preset == PivotPreset::BOTTOM_CENTER){
+        pivotPos.x = width / 2.0;
+    }else if (preset == PivotPreset::RIGHT_CENTER){
+        pivotPos.x = width;
+        pivotPos.y = height / 2.0;
+    }else if (preset == PivotPreset::LEFT_CENTER){
+        pivotPos.y = height / 2.0;
+    }else if (preset == PivotPreset::CENTER){
+        pivotPos.x = width / 2.0;
+        pivotPos.y = height / 2.0;
+    }
+
+    if (uiCamera){
+        pivotPos.y = height - pivotPos.y;
+    }
+
+    return pivotPos;
+}
+
+// flat meshes draw both sides: a UI camera is y-down, which reverses their winding
+static void disableFaceCulling(MeshComponent& mesh){
+    for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+        if (mesh.submeshes[s].faceCulling){
+            mesh.submeshes[s].faceCulling = false;
+            // the pipelines hold the cull mode
+            if (mesh.loaded)
+                mesh.needReload = true;
+        }
+    }
+}
+
+// a rect without a submesh of its own uses the first one
+static unsigned int getTileSubmesh(const TileRectData& rectData, const MeshComponent& mesh){
+    return (rectData.submeshId >= 0 && (unsigned int)rectData.submeshId < mesh.numSubmeshes) ? rectData.submeshId : 0;
+}
+
+// the texture of the first submesh when its own is empty
+static Texture* getTileTexture(unsigned int submeshId, MeshComponent& mesh){
+    Texture& texture = mesh.submeshes[submeshId].material.baseColorTexture;
+    Texture& mainTexture = mesh.submeshes[0].material.baseColorTexture;
+    return !texture.empty() ? &texture : (!mainTexture.empty() ? &mainTexture : nullptr);
+}
+
+// changes with the texture sizes, which pixel rects are normalized by
+static uint64_t getTexturesKey(const MeshComponent& mesh){
+    uint64_t key = mesh.numSubmeshes;
+    for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+        const Texture& texture = mesh.submeshes[s].material.baseColorTexture;
+        for (uint64_t value : {(uint64_t)texture.empty(), (uint64_t)texture.getWidth(), (uint64_t)texture.getHeight()}){
+            key = (key ^ value) * 1099511628211ull;
+        }
+    }
+    return key;
+}
+
 bool MeshSystem::createSprite(SpriteComponent& sprite, MeshComponent& mesh, CameraComponent& camera){
     // Check texture loading state BEFORE clearing the buffer to avoid leaving
     // the mesh with an empty vertex buffer when the texture is still loading.
@@ -438,8 +540,8 @@ bool MeshSystem::createSprite(SpriteComponent& sprite, MeshComponent& mesh, Came
     mesh.submeshes[0].primitiveType = PrimitiveType::TRIANGLES;
     mesh.submeshes[0].hasTextureRect = true;
     mesh.submeshes[0].textureShadow = true;
-    mesh.submeshes[0].faceCulling = false;
     mesh.numSubmeshes = 1;
+    disableFaceCulling(mesh);
 
     mesh.buffer.clear();
     mesh.buffer.addAttribute(AttributeType::POSITION, 3);
@@ -462,33 +564,7 @@ bool MeshSystem::createSprite(SpriteComponent& sprite, MeshComponent& mesh, Came
         sprite.height = texHeight;
     }
 
-    Vector2 pivotPos = Vector2(0, 0);
-
-    if (sprite.pivotPreset == PivotPreset::BOTTOM_RIGHT){
-        pivotPos.x = sprite.width;
-    }else if (sprite.pivotPreset == PivotPreset::TOP_RIGHT){
-        pivotPos.x = sprite.width;
-        pivotPos.y = sprite.height;
-    }else if (sprite.pivotPreset == PivotPreset::TOP_LEFT){
-        pivotPos.y = sprite.height;
-    }else if (sprite.pivotPreset == PivotPreset::TOP_CENTER){
-        pivotPos.x = sprite.width / 2.0;
-        pivotPos.y = sprite.height;
-    }else if (sprite.pivotPreset == PivotPreset::BOTTOM_CENTER){
-        pivotPos.x = sprite.width / 2.0;
-    }else if (sprite.pivotPreset == PivotPreset::RIGHT_CENTER){
-        pivotPos.x = sprite.width;
-        pivotPos.y = sprite.height / 2.0;
-    }else if (sprite.pivotPreset == PivotPreset::LEFT_CENTER){
-        pivotPos.y = sprite.height / 2.0;
-    }else if (sprite.pivotPreset == PivotPreset::CENTER){
-        pivotPos.x = sprite.width / 2.0;
-        pivotPos.y = sprite.height / 2.0;
-    }
-
-    if (camera.type == CameraType::CAMERA_UI){
-        pivotPos.y = sprite.height - pivotPos.y;
-    }
+    Vector2 pivotPos = getSpritePivot(sprite.pivotPreset, sprite.width, sprite.height, camera.type == CameraType::CAMERA_UI);
 
     mesh.buffer.addVector3(attVertex, Vector3(-pivotPos.x, -pivotPos.y, 0));
     mesh.buffer.addVector3(attVertex, Vector3(sprite.width-pivotPos.x, -pivotPos.y, 0));
@@ -567,8 +643,8 @@ bool MeshSystem::createSprite(SpriteComponent& sprite, MeshComponent& mesh, Came
 
 bool MeshSystem::createMeshPolygon(MeshPolygonComponent& polygon, MeshComponent& mesh){
     mesh.submeshes[0].primitiveType = PrimitiveType::TRIANGLE_STRIP;
-    mesh.submeshes[0].faceCulling = false;
     mesh.numSubmeshes = 1;
+    disableFaceCulling(mesh);
 
     mesh.buffer.clear();
     mesh.buffer.addAttribute(AttributeType::POSITION, 3);
@@ -657,13 +733,7 @@ bool MeshSystem::createTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
         if (preReserveTiles > 0){
             preReserveTiles--;
         }
-        TileRectData& rectData = tilemap.tilesRect[tilemap.tiles[i].rectId];
-        if (rectData.submeshId < 0 || (unsigned int)rectData.submeshId >= mesh.numSubmeshes){
-            continue;
-        }
-        Texture& texture = mesh.submeshes[rectData.submeshId].material.baseColorTexture;
-        Texture& mainTexture = mesh.submeshes[0].material.baseColorTexture;
-        Texture* tileTexture = !texture.empty() ? &texture : (!mainTexture.empty() ? &mainTexture : nullptr);
+        Texture* tileTexture = getTileTexture(getTileSubmesh(tilemap.tilesRect[tilemap.tiles[i].rectId], mesh), mesh);
         if (tileTexture && tileTexture->getWidth() == 0){
             TextureLoadResult texResult = tileTexture->load();
             if (texResult.state == ResourceLoadState::Loading){
@@ -674,6 +744,7 @@ bool MeshSystem::createTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
 
     mesh.submeshes[0].primitiveType = PrimitiveType::TRIANGLES;
     mesh.submeshes[0].hasTextureRect = true;
+    disableFaceCulling(mesh);
 
     mesh.buffer.clear();
     mesh.buffer.addAttribute(AttributeType::POSITION, 3);
@@ -742,12 +813,10 @@ bool MeshSystem::createTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
             tilemap.height = static_cast<unsigned int>(tilemap.tiles[i].position.y + tilemap.tiles[i].height);
 
         TileRectData& rectData = tilemap.tilesRect[tilemap.tiles[i].rectId];
-        int submeshId = (rectData.submeshId >= 0 && (unsigned int)rectData.submeshId < mesh.numSubmeshes) ? rectData.submeshId : 0;
+        const unsigned int submeshId = getTileSubmesh(rectData, mesh);
         Rect tileRect = rectData.rect;
 
-        Texture& texture = mesh.submeshes[submeshId].material.baseColorTexture;
-        Texture& mainTexture = mesh.submeshes[0].material.baseColorTexture;
-        Texture* tileTexture = !texture.empty() ? &texture : (!mainTexture.empty() ? &mainTexture : nullptr);
+        Texture* tileTexture = getTileTexture(submeshId, mesh);
 
         unsigned int texWidth = 0;
         unsigned int texHeight = 0;
@@ -808,7 +877,7 @@ bool MeshSystem::createTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
         const unsigned int vertexBase = (numTiles - 1) * 4;
         const float tileX = tilemap.tiles[i].position.x;
         const float tileY = tilemap.tiles[i].position.y;
-        acceptedTiles.push_back({vertexBase, (unsigned int)submeshId, 0,
+        acceptedTiles.push_back({vertexBase, submeshId, 0,
             AABB(Vector3(tileX, tileY, 0), Vector3(tileX + tilemap.tiles[i].width, tileY + tilemap.tiles[i].height, 0))});
 
     }
@@ -856,6 +925,7 @@ bool MeshSystem::createTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
         }
     }
     tilemap.renderedTiles = numTiles;
+    tilemap.texturesKey = getTexturesKey(mesh);
 
     return true;
 }
@@ -3084,19 +3154,15 @@ void MeshSystem::createTerrainNode(TerrainComponent& terrain, float x, float y, 
 
         node.childs[0] = terrain.numNodes;
         createTerrainNode(terrain, x - quarterSize, y - quarterSize, halfSize, lodDepth - 1);
-        terrain.nodes[node.childs[0]].visible = false;
 
         node.childs[1] = terrain.numNodes;
         createTerrainNode(terrain, x - quarterSize, y + quarterSize, halfSize, lodDepth - 1);
-        terrain.nodes[node.childs[1]].visible = false;
 
         node.childs[2] = terrain.numNodes;
         createTerrainNode(terrain, x + quarterSize, y - quarterSize, halfSize, lodDepth - 1);
-        terrain.nodes[node.childs[2]].visible = false;
 
         node.childs[3] = terrain.numNodes;
         createTerrainNode(terrain, x + quarterSize, y + quarterSize, halfSize, lodDepth - 1);
-        terrain.nodes[node.childs[3]].visible = false;
 
         node.hasChilds = true;
 
@@ -3699,6 +3765,29 @@ void MeshSystem::updateFoliageLayer(TerrainComponent& terrain, TerrainFoliageLay
             instmesh.fadeEnd = fadeEnd;
             instmesh.cullNearDistance = preview ? 0.0f : std::clamp(layer.minDrawDistance * distanceScale, 0.0f, drawDistance);
             mesh.castShadows = layer.castShadows;
+            // wind sway uses the engine's wind shader
+            static const std::string windShader = "shaders/wind.glsl";
+            const bool sway = layer.windSway > 0.0f;
+            const float swayHeight = mesh.verticesAABB.getMaximum().y;
+            for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+                std::string& shader = mesh.submeshes[s].material.shader;
+                if (sway ? shader.empty() : shader == windShader){
+                    shader = sway ? windShader : std::string();
+                    mesh.needReload = true;
+                }
+                ShaderUniformValues& values = mesh.submeshes[s].material.shaderUniforms;
+                if (ShaderUniforms::get(values, "windSway").x != layer.windSway || ShaderUniforms::get(values, "windSwayHeight").x != swayHeight){
+                    ShaderUniforms::set(values, "windSway", Vector4(layer.windSway, 0.0f, 0.0f, 0.0f));
+                    ShaderUniforms::set(values, "windSwayHeight", Vector4(swayHeight, 0.0f, 0.0f, 0.0f));
+                    mesh.needUpdateShaderUniforms = true;
+                }
+            }
+            // its reach in 20 m/s of wind
+            const float reach = layer.windSway * 4.0f;
+            if (mesh.vertexOffsetMax != reach){
+                mesh.vertexOffsetMax = reach;
+                mesh.needUpdateAABB = true;
+            }
 
             // Grows with headroom and never shrinks, so a draw distance drag rebuilds little.
             if (instmesh.maxInstances < capacity){
@@ -4873,11 +4962,6 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
                 scene->setEntityName(meshEntity, nodeName.empty() ? ("MeshNode " + std::to_string(nodeIdx)) : nodeName);
 
                 Transform& childTransform = scene->getComponent<Transform>(meshEntity);
-                // Visibility only propagates to children on change, and these arrive well
-                // after the root was set, so an invisible model would render every node
-                if (Transform* rootTransform = scene->findComponent<Transform>(entity)) {
-                    childTransform.visible = rootTransform->visible;
-                }
                 if (model.gltfModel->nodes[nodeIdx].skin >= 0) {
                     // Skinned nodes ignore their own transform (glTF spec): the skeleton drives the
                     // vertices in the model's space, so the child stays at identity under the root.
@@ -5078,6 +5162,12 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
                     mat->emissiveFactor[0],
                     mat->emissiveFactor[1],
                     mat->emissiveFactor[2]);
+                // brighter than 1 through KHR_materials_emissive_strength
+                auto emissiveStrength = mat->extensions.find("KHR_materials_emissive_strength");
+                if (emissiveStrength != mat->extensions.end() && emissiveStrength->second.Has("emissiveStrength") &&
+                        emissiveStrength->second.Get("emissiveStrength").IsNumber()) {
+                    mesh.submeshes[i].material.emissiveFactor *= (float)emissiveStrength->second.Get("emissiveStrength").GetNumberAsDouble();
+                }
                 // leaf backlighting is authored as a glTF extra, there is no core material slot for it
                 if (mat->extras.IsObject() && mat->extras.Has("doriax_foliage_transmission")) {
                     const auto& value = mat->extras.Get("doriax_foliage_transmission");
@@ -5477,6 +5567,7 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
     // building them for the same reason as the skeleton above (a static preview never plays them).
     if (!skipEntities && !Engine::isAsyncThread()) {
         model.animations.clear();
+        model.animationTracksMapping.clear();
 
         for (size_t i = 0; i < model.gltfModel->animations.size(); i++) {
             const tinygltf::Animation &animation = model.gltfModel->animations[i];
@@ -5497,220 +5588,54 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
 
             model.animations.push_back(anim);
 
+            // a clip is found by name, so only a unique one is mapped
+            const bool mapped = findUniqueGLTFName(model.gltfModel->animations, animation.name) == (int)i;
+
             for (size_t j = 0; j < animation.channels.size(); j++) {
 
                 const tinygltf::AnimationChannel &channel = animation.channels[j];
-                if (!isValidGLTFIndex(channel.sampler, animation.samplers)) {
-                    Log::warn("Cannot load animation: %s, channel %zu has invalid sampler", animation.name.c_str(), j);
+
+                ModelTrackKeys keys;
+                if (!getGLTFChannelKeys(model, (int)i, (int)j, keys)) {
                     continue;
                 }
 
-                const tinygltf::AnimationSampler &sampler = animation.samplers[channel.sampler];
+                float duration = keys.keyframe.times.back();
 
-                if (!isValidGLTFIndex(sampler.input, model.gltfModel->accessors) ||
-                    !isValidGLTFIndex(sampler.output, model.gltfModel->accessors)) {
-                    Log::warn("Cannot load animation: %s, channel %zu has invalid accessor", animation.name.c_str(), j);
+                Entity track;
+
+                track = scene->createEntity();
+                if (track == NULL_ENTITY) {
                     continue;
                 }
 
-                tinygltf::Accessor accessorIn = model.gltfModel->accessors[sampler.input];
-                if (!isValidGLTFIndex(accessorIn.bufferView, model.gltfModel->bufferViews)) {
-                    Log::warn("Cannot load animation: %s, channel %zu has invalid input buffer view", animation.name.c_str(), j);
-                    continue;
+                std::string trackName = animName + " " + channel.target_path;
+                if (channel.target_node >= 0 && channel.target_node < model.gltfModel->nodes.size()) {
+                    std::string nodeName = model.gltfModel->nodes[channel.target_node].name;
+                    if (!nodeName.empty()) {
+                        trackName = nodeName + " " + channel.target_path;
+                    }
                 }
+                scene->setEntityName(track, trackName);
 
-                tinygltf::BufferView bufferViewIn = model.gltfModel->bufferViews[accessorIn.bufferView];
+                scene->addComponent<ActionComponent>(track);
+                setModelTrackKeys(track, keys);
 
-                tinygltf::Accessor accessorOut = model.gltfModel->accessors[sampler.output];
-                if (!isValidGLTFIndex(accessorOut.bufferView, model.gltfModel->bufferViews)) {
-                    Log::warn("Cannot load animation: %s, channel %zu has invalid output buffer view", animation.name.c_str(), j);
-                    continue;
-                }
+                ActionComponent& actiontrack = scene->getComponent<ActionComponent>(track);
 
-                tinygltf::BufferView bufferViewOut = model.gltfModel->bufferViews[accessorOut.bufferView];
-
-                if (!isValidGLTFIndex(bufferViewIn.buffer, model.gltfModel->buffers) ||
-                    !isValidGLTFIndex(bufferViewOut.buffer, model.gltfModel->buffers) ||
-                    accessorIn.count == 0 || accessorOut.count == 0) {
-                    Log::warn("Cannot load animation: %s, channel %zu has invalid buffer data", animation.name.c_str(), j);
-                    continue;
-                }
-
-                //TODO: Implement rotation and weights non float
-                if (accessorOut.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
-
-                    // GLTF sampler interpolation (glTF 2.0): LINEAR (default), STEP or CUBICSPLINE
-                    bool step = (sampler.interpolation.compare("STEP") == 0);
-                    bool cubic = (sampler.interpolation.compare("CUBICSPLINE") == 0);
-                    if (!step && !cubic && !sampler.interpolation.empty() && sampler.interpolation.compare("LINEAR") != 0) {
-                        Log::warn("Animation: %s, channel %zu has unknown interpolation \"%s\", assuming LINEAR",
-                                animation.name.c_str(), j, sampler.interpolation.c_str());
-                    }
-
-                    if (cubic && accessorIn.count < 2) {
-                        // spec: a CUBICSPLINE sampler must have at least 2 keyframes
-                        Log::warn("Cannot load animation: %s, channel %zu: CUBICSPLINE needs at least 2 keyframes",
-                                animation.name.c_str(), j);
-                        continue;
-                    }
-
-                    // CUBICSPLINE stores an (in-tangent, value, out-tangent) triple per
-                    // keyframe, so its output accessor has 3x the input elements; weights
-                    // additionally pack one scalar per morph target into each element.
-                    size_t outPerKey = cubic ? 3 : 1;
-                    if (channel.target_path.compare("weights") == 0) {
-                        if (accessorOut.count % (accessorIn.count * outPerKey) != 0) {
-                            Log::warn("Cannot load animation: %s, channel %zu has %zu output elements, not a multiple of %zu",
-                                    animation.name.c_str(), j, accessorOut.count, accessorIn.count * outPerKey);
-                            continue;
-                        }
-                    } else if (accessorOut.count != accessorIn.count * outPerKey) {
-                        Log::warn("Cannot load animation: %s, channel %zu has %zu output elements, expected %zu",
-                                animation.name.c_str(), j, accessorOut.count, accessorIn.count * outPerKey);
-                        continue;
-                    }
-
-                    std::vector<unsigned char>& inputData = model.gltfModel->buffers[bufferViewIn.buffer].data;
-                    std::vector<unsigned char>& outputData = model.gltfModel->buffers[bufferViewOut.buffer].data;
-                    if (inputData.empty() || outputData.empty()) {
-                        Log::warn("Cannot load animation: %s, channel %zu has empty buffer data", animation.name.c_str(), j);
-                        continue;
-                    }
-
-                    float *timeValues = (float *) (inputData.data() + bufferViewIn.byteOffset + accessorIn.byteOffset);
-                    float *values = (float *) (outputData.data() + bufferViewOut.byteOffset + accessorOut.byteOffset);
-
-                    float duration = timeValues[accessorIn.count - 1];
-
-                    Entity track;
-
-                    track = scene->createEntity();
-                    if (track == NULL_ENTITY) {
-                        continue;
-                    }
-
-                    std::string trackName = animName + " " + channel.target_path;
-                    if (channel.target_node >= 0 && channel.target_node < model.gltfModel->nodes.size()) {
-                        std::string nodeName = model.gltfModel->nodes[channel.target_node].name;
-                        if (!nodeName.empty()) {
-                            trackName = nodeName + " " + channel.target_path;
-                        }
-                    }
-                    scene->setEntityName(track, trackName);
-
-                    scene->addComponent<ActionComponent>(track);
-                    scene->addComponent<KeyframeTracksComponent>(track);
-
-                    ActionComponent& actiontrack = scene->getComponent<ActionComponent>(track);
-                    KeyframeTracksComponent& keyframe = scene->getComponent<KeyframeTracksComponent>(track);
-
-                    if (step && accessorIn.count > 1) {
-                        // GLTF STEP holds each key's value for its whole segment
-                        keyframe.easings.assign(accessorIn.count - 1, EaseType::STEP);
-                    }
-
-                    // CUBICSPLINE element layout per keyframe: in-tangent, value, out-tangent
-                    bool foundTrack = false;
-                    if (channel.target_path.compare("translation") == 0) {
-                        foundTrack = true;
-                        scene->addComponent<TranslateTracksComponent>(track);
-                        TranslateTracksComponent& translatetracks = scene->getComponent<TranslateTracksComponent>(track);
-                        for (int c = 0; c < accessorIn.count; c++) {
-                            const float* v = cubic ? &values[(9 * c) + 3] : &values[3 * c];
-                            Vector3 positionAc(v[0], v[1], v[2]);
-
-                            keyframe.times.push_back(timeValues[c]);
-                            translatetracks.values.push_back(positionAc);
-                            if (cubic) {
-                                const float* a = &values[9 * c];
-                                const float* b = &values[(9 * c) + 6];
-                                translatetracks.inTangents.push_back(Vector3(a[0], a[1], a[2]));
-                                translatetracks.outTangents.push_back(Vector3(b[0], b[1], b[2]));
-                            }
-                        }
-                    }
-                    if (channel.target_path.compare("rotation") == 0) {
-                        foundTrack = true;
-                        scene->addComponent<RotateTracksComponent>(track);
-                        RotateTracksComponent& rotatetracks = scene->getComponent<RotateTracksComponent>(track);
-                        for (int c = 0; c < accessorIn.count; c++) {
-                            const float* v = cubic ? &values[(12 * c) + 4] : &values[4 * c];
-                            Quaternion rotationAc(v[3], v[0], v[1], v[2]);
-
-                            keyframe.times.push_back(timeValues[c]);
-                            rotatetracks.values.push_back(rotationAc);
-                            if (cubic) {
-                                const float* a = &values[12 * c];
-                                const float* b = &values[(12 * c) + 8];
-                                rotatetracks.inTangents.push_back(Quaternion(a[3], a[0], a[1], a[2]));
-                                rotatetracks.outTangents.push_back(Quaternion(b[3], b[0], b[1], b[2]));
-                            }
-                        }
-                    }
-                    if (channel.target_path.compare("scale") == 0) {
-                        foundTrack = true;
-                        scene->addComponent<ScaleTracksComponent>(track);
-                        ScaleTracksComponent& scaletracks = scene->getComponent<ScaleTracksComponent>(track);
-                        for (int c = 0; c < accessorIn.count; c++) {
-                            const float* v = cubic ? &values[(9 * c) + 3] : &values[3 * c];
-                            Vector3 scaleAc(v[0], v[1], v[2]);
-
-                            keyframe.times.push_back(timeValues[c]);
-                            scaletracks.values.push_back(scaleAc);
-                            if (cubic) {
-                                const float* a = &values[9 * c];
-                                const float* b = &values[(9 * c) + 6];
-                                scaletracks.inTangents.push_back(Vector3(a[0], a[1], a[2]));
-                                scaletracks.outTangents.push_back(Vector3(b[0], b[1], b[2]));
-                            }
-                        }
-                    }
-                    if (channel.target_path.compare("weights") == 0) {
-                        foundTrack = true;
-                        scene->addComponent<MorphTracksComponent>(track);
-                        MorphTracksComponent& morphtracks = scene->getComponent<MorphTracksComponent>(track);
-                        int morphNum = accessorOut.count / (accessorIn.count * outPerKey);
-                        for (int c = 0; c < accessorIn.count; c++) {
-                            // CUBICSPLINE weights group per keyframe: a1..an, v1..vn, b1..bn
-                            size_t base = (size_t)morphNum * outPerKey * c;
-                            size_t vOff = base + (cubic ? morphNum : 0);
-                            std::vector<float> weightsAc;
-                            for (int m = 0; m < morphNum; m++) {
-                                weightsAc.push_back(values[vOff + m]);
-                            }
-
-                            keyframe.times.push_back(timeValues[c]);
-                            morphtracks.values.push_back(weightsAc);
-                            if (cubic) {
-                                std::vector<float> inTg;
-                                std::vector<float> outTg;
-                                for (int m = 0; m < morphNum; m++) {
-                                    inTg.push_back(values[base + m]);
-                                    outTg.push_back(values[base + (2 * morphNum) + m]);
-                                }
-                                morphtracks.inTangents.push_back(inTg);
-                                morphtracks.outTangents.push_back(outTg);
-                            }
-                        }
-                    }
-
-                    if (foundTrack) {
-                        auto targetNode = model.nodesIdMapping.find(channel.target_node);
-                        if (targetNode != model.nodesIdMapping.end())
-                            actiontrack.target = targetNode->second;
-                        else if (model.bonesIdMapping.count(channel.target_node))
-                            actiontrack.target = model.bonesIdMapping[channel.target_node];
-                        else if (model.meshNodesMapping.count(channel.target_node))
-                            actiontrack.target = model.meshNodesMapping[channel.target_node];
-                        else
-                            actiontrack.target = entity;
-                        animcomp.actions.push_back({0, duration, track});
-                    }else{
-                        scene->destroyEntity(track);
-                    }
-
-                }else{
-                    Log::error("Cannot load animation: %s, channel %i: no float elements", animation.name.c_str(), j);
+                auto targetNode = model.nodesIdMapping.find(channel.target_node);
+                if (targetNode != model.nodesIdMapping.end())
+                    actiontrack.target = targetNode->second;
+                else if (model.bonesIdMapping.count(channel.target_node))
+                    actiontrack.target = model.bonesIdMapping[channel.target_node];
+                else if (model.meshNodesMapping.count(channel.target_node))
+                    actiontrack.target = model.meshNodesMapping[channel.target_node];
+                else
+                    actiontrack.target = entity;
+                animcomp.actions.push_back({0, duration, track});
+                const std::string& nodeName = isValidGLTFIndex(channel.target_node, model.gltfModel->nodes) ? model.gltfModel->nodes[channel.target_node].name : std::string();
+                if (mapped && findUniqueGLTFName(model.gltfModel->nodes, nodeName) == channel.target_node) {
+                    model.animationTracksMapping[{animation.name, nodeName, channel.target_path}] = {track, false};
                 }
             }
 
@@ -5721,6 +5646,41 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
 
         }
     } // !skipEntities
+
+    // pending tracks take their keys and length from the file
+    if (skipEntities && !Engine::isAsyncThread()) {
+        // the first frame of a track is the one the import made
+        std::unordered_map<Entity, ActionFrame*> frames;
+        for (Entity anim : model.animations) {
+            AnimationComponent* animcomp = scene->isEntityCreated(anim) ? scene->findComponent<AnimationComponent>(anim) : nullptr;
+            for (size_t f = 0; animcomp && f < animcomp->actions.size(); f++) {
+                frames.emplace(animcomp->actions[f].action, &animcomp->actions[f]);
+            }
+        }
+
+        size_t missing = 0;
+        for (auto& [source, track] : model.animationTracksMapping) {
+            KeyframeTracksComponent* keyframe = scene->isEntityCreated(track.entity) ? scene->findComponent<KeyframeTracksComponent>(track.entity) : nullptr;
+            if (!keyframe || !track.pending) {
+                continue;
+            }
+            const auto& [animation, node, path] = source;
+            ModelTrackKeys keys;
+            if (!getModelTrackKeys(model, animation, node, path, keys)) {
+                missing++;
+                continue;
+            }
+            auto frame = frames.find(track.entity);
+            if (frame != frames.end() && keyframe->times.empty()) {
+                frame->second->duration = keys.keyframe.times.back();
+            }
+            setModelTrackKeys(track.entity, keys);
+            track.pending = false;
+        }
+        if (missing > 0) {
+            Log::warn("%zu animation tracks are no longer in %s, choose the file again to update its clips", missing, filename.c_str());
+        }
+    }
 
     if (asyncLoad) {
         ResourceProgress::updateProgress(buildId, 0.95f); // Animations processed
@@ -5793,6 +5753,246 @@ bool MeshSystem::loadGLTF(Entity entity, const std::string filename, bool asyncL
     return true;
 }
 
+template<typename T>
+int MeshSystem::findUniqueGLTFName(const std::vector<T>& values, const std::string& name){
+    if (name.empty()) {
+        return -1;
+    }
+    int found = -1;
+    for (size_t i = 0; i < values.size(); i++) {
+        if (values[i].name == name) {
+            if (found >= 0) {
+                return -1;
+            }
+            found = (int)i;
+        }
+    }
+
+    return found;
+}
+
+bool MeshSystem::getModelTrackKeys(const ModelComponent& model, const std::string& animation, const std::string& node, const std::string& path, ModelTrackKeys& keys){
+    if (!model.gltfModel) {
+        return false;
+    }
+    int animationIndex = findUniqueGLTFName(model.gltfModel->animations, animation);
+    int nodeIndex = findUniqueGLTFName(model.gltfModel->nodes, node);
+    if (animationIndex < 0 || nodeIndex < 0) {
+        return false;
+    }
+    const std::vector<tinygltf::AnimationChannel>& channels = model.gltfModel->animations[animationIndex].channels;
+    for (size_t c = 0; c < channels.size(); c++) {
+        if (channels[c].target_node == nodeIndex && channels[c].target_path == path) {
+            return getGLTFChannelKeys(model, animationIndex, (int)c, keys);
+        }
+    }
+
+    return false;
+}
+
+bool MeshSystem::getGLTFChannelKeys(const ModelComponent& model, int animationIndex, int channelIndex, ModelTrackKeys& keys){
+    keys = ModelTrackKeys();
+
+    if (!model.gltfModel || !isValidGLTFIndex(animationIndex, model.gltfModel->animations)) {
+        return false;
+    }
+
+    const tinygltf::Animation &animation = model.gltfModel->animations[animationIndex];
+    if (!isValidGLTFIndex(channelIndex, animation.channels)) {
+        return false;
+    }
+
+    const tinygltf::AnimationChannel &channel = animation.channels[channelIndex];
+    if (!isValidGLTFIndex(channel.sampler, animation.samplers)) {
+        Log::warn("Cannot load animation: %s, channel %i has invalid sampler", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    const tinygltf::AnimationSampler &sampler = animation.samplers[channel.sampler];
+
+    if (!isValidGLTFIndex(sampler.input, model.gltfModel->accessors) ||
+        !isValidGLTFIndex(sampler.output, model.gltfModel->accessors)) {
+        Log::warn("Cannot load animation: %s, channel %i has invalid accessor", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    const tinygltf::Accessor& accessorIn = model.gltfModel->accessors[sampler.input];
+    if (!isValidGLTFIndex(accessorIn.bufferView, model.gltfModel->bufferViews)) {
+        Log::warn("Cannot load animation: %s, channel %i has invalid input buffer view", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    const tinygltf::BufferView& bufferViewIn = model.gltfModel->bufferViews[accessorIn.bufferView];
+
+    const tinygltf::Accessor& accessorOut = model.gltfModel->accessors[sampler.output];
+    if (!isValidGLTFIndex(accessorOut.bufferView, model.gltfModel->bufferViews)) {
+        Log::warn("Cannot load animation: %s, channel %i has invalid output buffer view", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    const tinygltf::BufferView& bufferViewOut = model.gltfModel->bufferViews[accessorOut.bufferView];
+
+    if (!isValidGLTFIndex(bufferViewIn.buffer, model.gltfModel->buffers) ||
+        !isValidGLTFIndex(bufferViewOut.buffer, model.gltfModel->buffers) ||
+        accessorIn.count == 0 || accessorOut.count == 0) {
+        Log::warn("Cannot load animation: %s, channel %i has invalid buffer data", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    //TODO: Implement rotation and weights non float
+    if (accessorOut.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) {
+        Log::error("Cannot load animation: %s, channel %i: no float elements", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    // GLTF sampler interpolation (glTF 2.0): LINEAR (default), STEP or CUBICSPLINE
+    bool step = (sampler.interpolation.compare("STEP") == 0);
+    bool cubic = (sampler.interpolation.compare("CUBICSPLINE") == 0);
+    if (!step && !cubic && !sampler.interpolation.empty() && sampler.interpolation.compare("LINEAR") != 0) {
+        Log::warn("Animation: %s, channel %i has unknown interpolation \"%s\", assuming LINEAR",
+                animation.name.c_str(), channelIndex, sampler.interpolation.c_str());
+    }
+
+    if (cubic && accessorIn.count < 2) {
+        // spec: a CUBICSPLINE sampler must have at least 2 keyframes
+        Log::warn("Cannot load animation: %s, channel %i: CUBICSPLINE needs at least 2 keyframes",
+                animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    // CUBICSPLINE stores an (in-tangent, value, out-tangent) triple per
+    // keyframe, so its output accessor has 3x the input elements; weights
+    // additionally pack one scalar per morph target into each element.
+    size_t outPerKey = cubic ? 3 : 1;
+    if (channel.target_path.compare("weights") == 0) {
+        if (accessorOut.count % (accessorIn.count * outPerKey) != 0) {
+            Log::warn("Cannot load animation: %s, channel %i has %zu output elements, not a multiple of %zu",
+                    animation.name.c_str(), channelIndex, accessorOut.count, accessorIn.count * outPerKey);
+            return false;
+        }
+    } else if (accessorOut.count != accessorIn.count * outPerKey) {
+        Log::warn("Cannot load animation: %s, channel %i has %zu output elements, expected %zu",
+                animation.name.c_str(), channelIndex, accessorOut.count, accessorIn.count * outPerKey);
+        return false;
+    }
+
+    const std::vector<unsigned char>& inputData = model.gltfModel->buffers[bufferViewIn.buffer].data;
+    const std::vector<unsigned char>& outputData = model.gltfModel->buffers[bufferViewOut.buffer].data;
+    if (inputData.empty() || outputData.empty()) {
+        Log::warn("Cannot load animation: %s, channel %i has empty buffer data", animation.name.c_str(), channelIndex);
+        return false;
+    }
+
+    const float *timeValues = (const float *) (inputData.data() + bufferViewIn.byteOffset + accessorIn.byteOffset);
+    const float *values = (const float *) (outputData.data() + bufferViewOut.byteOffset + accessorOut.byteOffset);
+
+    keys.path = channel.target_path;
+    keys.keyframe.times.assign(timeValues, timeValues + accessorIn.count);
+
+    if (step && accessorIn.count > 1) {
+        // GLTF STEP holds each key's value for its whole segment
+        keys.keyframe.easings.assign(accessorIn.count - 1, EaseType::STEP);
+    }
+
+    // CUBICSPLINE element layout per keyframe: in-tangent, value, out-tangent
+    if (keys.path == "translation") {
+        for (int c = 0; c < accessorIn.count; c++) {
+            const float* v = cubic ? &values[(9 * c) + 3] : &values[3 * c];
+            keys.translate.values.push_back(Vector3(v[0], v[1], v[2]));
+            if (cubic) {
+                const float* a = &values[9 * c];
+                const float* b = &values[(9 * c) + 6];
+                keys.translate.inTangents.push_back(Vector3(a[0], a[1], a[2]));
+                keys.translate.outTangents.push_back(Vector3(b[0], b[1], b[2]));
+            }
+        }
+    } else if (keys.path == "rotation") {
+        for (int c = 0; c < accessorIn.count; c++) {
+            const float* v = cubic ? &values[(12 * c) + 4] : &values[4 * c];
+            keys.rotate.values.push_back(Quaternion(v[3], v[0], v[1], v[2]));
+            if (cubic) {
+                const float* a = &values[12 * c];
+                const float* b = &values[(12 * c) + 8];
+                keys.rotate.inTangents.push_back(Quaternion(a[3], a[0], a[1], a[2]));
+                keys.rotate.outTangents.push_back(Quaternion(b[3], b[0], b[1], b[2]));
+            }
+        }
+    } else if (keys.path == "scale") {
+        for (int c = 0; c < accessorIn.count; c++) {
+            const float* v = cubic ? &values[(9 * c) + 3] : &values[3 * c];
+            keys.scale.values.push_back(Vector3(v[0], v[1], v[2]));
+            if (cubic) {
+                const float* a = &values[9 * c];
+                const float* b = &values[(9 * c) + 6];
+                keys.scale.inTangents.push_back(Vector3(a[0], a[1], a[2]));
+                keys.scale.outTangents.push_back(Vector3(b[0], b[1], b[2]));
+            }
+        }
+    } else if (keys.path == "weights") {
+        int morphNum = accessorOut.count / (accessorIn.count * outPerKey);
+        for (int c = 0; c < accessorIn.count; c++) {
+            // CUBICSPLINE weights group per keyframe: a1..an, v1..vn, b1..bn
+            size_t base = (size_t)morphNum * outPerKey * c;
+            size_t vOff = base + (cubic ? morphNum : 0);
+            std::vector<float> weightsAc;
+            for (int m = 0; m < morphNum; m++) {
+                weightsAc.push_back(values[vOff + m]);
+            }
+
+            keys.morph.values.push_back(weightsAc);
+            if (cubic) {
+                std::vector<float> inTg;
+                std::vector<float> outTg;
+                for (int m = 0; m < morphNum; m++) {
+                    inTg.push_back(values[base + m]);
+                    outTg.push_back(values[base + (2 * morphNum) + m]);
+                }
+                keys.morph.inTangents.push_back(inTg);
+                keys.morph.outTangents.push_back(outTg);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    return true;
+}
+
+template<typename T>
+static void setTrackComponent(Scene* scene, Entity track, T& tracks){
+    if (T* existing = scene->findComponent<T>(track)) {
+        if (existing->values.empty()) {
+            *existing = std::move(tracks);
+        }
+    } else {
+        scene->addComponent<T>(track, std::move(tracks));
+    }
+}
+
+// fills what is still empty, a script may have set the rest
+void MeshSystem::setModelTrackKeys(Entity track, ModelTrackKeys& keys){
+    if (!scene->findComponent<KeyframeTracksComponent>(track)) {
+        scene->addComponent<KeyframeTracksComponent>(track);
+    }
+    KeyframeTracksComponent& keyframe = scene->getComponent<KeyframeTracksComponent>(track);
+    if (keyframe.times.empty()) {
+        keyframe.times = std::move(keys.keyframe.times);
+    }
+    if (keyframe.easings.empty()) {
+        keyframe.easings = std::move(keys.keyframe.easings);
+    }
+
+    if (keys.path == "translation") {
+        setTrackComponent(scene, track, keys.translate);
+    } else if (keys.path == "rotation") {
+        setTrackComponent(scene, track, keys.rotate);
+    } else if (keys.path == "scale") {
+        setTrackComponent(scene, track, keys.scale);
+    } else if (keys.path == "weights") {
+        setTrackComponent(scene, track, keys.morph);
+    }
+}
+
 // An OBJ index is -1 when the face omits that attribute, and a corrupt file can point past the array
 static bool objIndexInRange(int index, size_t elements, size_t arraySize){
     return index >= 0 && (elements * static_cast<size_t>(index) + elements) <= arraySize;
@@ -5845,6 +6045,7 @@ bool MeshSystem::loadOBJ(Entity entity, const std::string filename, bool asyncLo
 
     // Taken before the submeshes are rewritten, put back once they are filled.
     const SubmeshOverrides submeshOverrides = collectSubmeshOverrides(entity, model);
+    const MeshSettings meshSettings = getMeshSettings(mesh);
 
     scene->getSystem<RenderSystem>()->prepareMeshForDataReload(entity, mesh);
 
@@ -6118,6 +6319,8 @@ bool MeshSystem::loadOBJ(Entity entity, const std::string filename, bool asyncLo
     std::reverse(mesh.submeshes.data(), mesh.submeshes.data() + mesh.numSubmeshes);
 
     applySubmeshOverrides(submeshOverrides, entity, model);
+    // keeps the shader set before loading
+    setMeshSettings(meshSettings, mesh);
 
     calculateMeshAABB(mesh);
 
@@ -6184,6 +6387,7 @@ void MeshSystem::clearAnimationMapping(ModelComponent& model){
             scene->destroyEntity(model.animations[i]);
     }
     model.animations.clear();
+    model.animationTracksMapping.clear();
 }
 
 void MeshSystem::clearMeshNodeMapping(ModelComponent& model){
@@ -6362,6 +6566,15 @@ bool MeshSystem::createOrUpdateMeshPolygon(MeshPolygonComponent& polygon, MeshCo
 }
 
 bool MeshSystem::createOrUpdateTilemap(TilemapComponent& tilemap, MeshComponent& mesh){
+    // Mesh::setTexture does not count the submesh it sets
+    if (mesh.numSubmeshes == 0 && !mesh.submeshes[0].material.baseColorTexture.empty()){
+        mesh.numSubmeshes = 1;
+    }
+
+    if (tilemap.texturesKey != getTexturesKey(mesh)){
+        tilemap.needUpdateTilemap = true;
+    }
+
     if (tilemap.needUpdateTilemap){
         if (tilemap.automaticFlipY){
             CameraComponent& camera =  scene->getComponent<CameraComponent>(scene->getCamera());
@@ -6422,6 +6635,50 @@ bool MeshSystem::createOrUpdateModel(Entity entity, ModelComponent& model){
     }
 
     return true;
+}
+
+bool MeshSystem::hasGeometry(const MeshComponent& mesh){
+    if (mesh.buffer.getSize() > 0)
+        return true;
+    for (unsigned int i = 0; i < mesh.numExternalBuffers; i++){
+        if (mesh.eBuffers[i].getSize() > 0)
+            return true;
+    }
+    return false;
+}
+
+void MeshSystem::prepareSpriteBounds(){
+    // no camera yet: Scene::load() adds a UI one
+    Entity cameraEntity = scene->getCamera();
+    CameraComponent* camera = (cameraEntity != NULL_ENTITY) ? scene->findComponent<CameraComponent>(cameraEntity) : nullptr;
+    const bool uiCamera = !camera || camera->type == CameraType::CAMERA_UI;
+
+    auto sprites = scene->getComponentArray<SpriteComponent>();
+    for (int i = 0; i < sprites->size(); i++){
+        const SpriteComponent& sprite = sprites->getComponentFromIndex(i);
+        if (!sprite.needUpdateSprite)
+            continue;
+
+        // a built sprite keeps the box of the geometry it still draws until the rebuild
+        MeshComponent* mesh = scene->findComponent<MeshComponent>(sprites->getEntity(i));
+        if (!mesh || hasGeometry(*mesh))
+            continue;
+
+        // the box only: geometry stays dirty, so the update builds it with the camera init() leaves
+        float width = sprite.width;
+        float height = sprite.height;
+        if (width == 0 && height == 0){
+            const Texture& texture = mesh->submeshes[0].material.baseColorTexture;
+            width = texture.getWidth();
+            height = texture.getHeight();
+            if (width == 0 || height == 0)
+                continue; // the size comes with the texture
+        }
+        Vector2 pivot = getSpritePivot(sprite.pivotPreset, width, height, uiCamera);
+        mesh->verticesAABB = AABB(Vector3(-pivot.x, -pivot.y, 0), Vector3(width - pivot.x, height - pivot.y, 0));
+        mesh->aabb = mesh->verticesAABB;
+        mesh->needUpdateAABB = true;
+    }
 }
 
 void MeshSystem::load(){

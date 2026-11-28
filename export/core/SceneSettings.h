@@ -6,6 +6,7 @@
 
 #include "render/Render.h"
 #include "shader/ShaderUniforms.h"
+#include "shader/ShaderTextures.h"
 #include "math/Vector2.h"
 #include "math/Vector3.h"
 #include "math/Vector4.h"
@@ -20,6 +21,14 @@ namespace doriax{
         AUTO
     };
 
+    // curve from the scene brightness to the screen
+    enum class ToneMapping {
+        NONE,     // clips at white
+        REINHARD,
+        ACES,
+        AGX
+    };
+
     // PCF filter quality of shadow edges, uniform-driven (no shader rebuild).
     // 3D shadows (shadowQuality): NONE = 1 tap, LOW = 3x3, MEDIUM = 5x5, HIGH = 7x7.
     // 2D shadows (shadow2DQuality): NONE = 1 tap, LOW = 5, MEDIUM = 9, HIGH = 13 taps
@@ -31,21 +40,60 @@ namespace doriax{
         HIGH
     };
 
-    // One user post-process pass: a forked fullscreen shader run after the scene color.
-    // Uniforms are keyed by the name reflected from the shader's u_fs_postParams block,
-    // so a renamed or removed member just drops and an unset one stays zero.
+    // One user post-process pass: a shader file whose getColor runs over the scene color.
+    // Uniforms and textures hold the values of its #pragma param declarations, by name.
+    /// One entry of a scene's post-process chain: the shader file to run over the finished image,
+    /// whether it runs, and the values and textures of the parameters it declares. Passes are plain
+    /// values — build them, then hand the whole chain to Scene.postProcessPasses. To change a value on
+    /// a chain that is already running, use Scene.setPostProcessUniform, which does not rebuild the
+    /// chain.
+    /// https://docs.doriax.org/reference/classes/postprocesspass/
     struct PostProcessPass {
-        std::string shader; // project-relative fork base, empty = built-in passthrough
+        /// Project-relative path of the `postprocess` shader file (`.glsl`) or shader graph (`.shader`), or
+        /// one of the engine's, such as `"shaders/vignette.glsl"`. Its `getColor` hook runs over the
+        /// finished image and receives the previous pass at each pixel. Empty runs the built-in
+        /// passthrough, which is also what a shader that fails to build falls back to.
+        std::string shader; // project-relative shader file or graph, empty = passthrough
+        /// Whether the pass runs. A disabled pass keeps its shader and values, and is still exported, so it
+        /// can be turned back on at runtime with Scene.setPostProcessPassEnabled.
         bool enabled = true;
         ShaderUniformValues uniforms;
+        ShaderTextureValues textures;
 
         // applied by Scene::setPostProcessPasses (Scene::setPostProcessUniform edits a live pass)
+        /// Values of the parameters the shader declares with `#pragma param`, keyed by name and stored in
+        /// `uniforms`. A name the shader does not declare is stored but unused, and a parameter with no
+        /// value reads its declared default. A narrower value leaves the remaining components at zero.
+        /// These edit the pass value only; the scene picks the change up when the chain is set again (a
+        /// value-only change keeps the compiled chain).
         void setUniform(const std::string& name, const Vector4& value) { ShaderUniforms::set(uniforms, name, value); }
+        /// Values of the parameters the shader declares with `#pragma param`, keyed by name and stored in
+        /// `uniforms`. A name the shader does not declare is stored but unused, and a parameter with no
+        /// value reads its declared default. A narrower value leaves the remaining components at zero.
+        /// These edit the pass value only; the scene picks the change up when the chain is set again (a
+        /// value-only change keeps the compiled chain).
         void setUniform(const std::string& name, const Vector3& value) { setUniform(name, Vector4(value.x, value.y, value.z, 0.0f)); }
+        /// Values of the parameters the shader declares with `#pragma param`, keyed by name and stored in
+        /// `uniforms`. A name the shader does not declare is stored but unused, and a parameter with no
+        /// value reads its declared default. A narrower value leaves the remaining components at zero.
+        /// These edit the pass value only; the scene picks the change up when the chain is set again (a
+        /// value-only change keeps the compiled chain).
         void setUniform(const std::string& name, const Vector2& value) { setUniform(name, Vector4(value.x, value.y, 0.0f, 0.0f)); }
+        /// Values of the parameters the shader declares with `#pragma param`, keyed by name and stored in
+        /// `uniforms`. A name the shader does not declare is stored but unused, and a parameter with no
+        /// value reads its declared default. A narrower value leaves the remaining components at zero.
+        /// These edit the pass value only; the scene picks the change up when the chain is set again (a
+        /// value-only change keeps the compiled chain).
         void setUniform(const std::string& name, float value) { setUniform(name, Vector4(value, 0.0f, 0.0f, 0.0f)); }
         Vector4 getUniform(const std::string& name) const { return ShaderUniforms::get(uniforms, name); }
         bool removeUniform(const std::string& name) { return ShaderUniforms::remove(uniforms, name); }
+        /// Texture parameters the shader declares with `#pragma param texture2D` or `textureCube` (see
+        /// Textures), keyed by name and stored in `textures`. An empty texture draws the declared default.
+        /// Like the values, a texture reaches the scene when the chain is set again, but a changed texture
+        /// rebuilds the chain; on a running chain, Scene.setPostProcessTexture sets one directly.
+        /// `getTexture` returns the stored texture, empty when none.
+        void setTexture(const std::string& name, const Texture& texture) { ShaderTextures::set(textures, name, texture); }
+        Texture getTexture(const std::string& name) const { return ShaderTextures::get(textures, name); }
     };
 
     // Plain-data scene configuration whose member initializers are the engine's factory
@@ -73,11 +121,15 @@ namespace doriax{
         float ambientLight2DIntensity = 1.0f;
         ShadowQuality shadow2DQuality = ShadowQuality::LOW;
 
-        bool ssaoEnabled = false;
-        float ssaoRadius = 0.5f;
-        float ssaoIntensity = 1.0f;
-        float ssaoBias = 0.025f;
-        bool ssaoDebug = false;
+        bool gtaoEnabled = false;
+        float gtaoRadius = 0.5f;
+        float gtaoIntensity = 1.0f;
+        float gtaoThinOccluders = 1.0f;
+        bool gtaoHalfResolution = false;
+        bool gtaoDebug = false;
+
+        // saved scene shader parameters by "Collection.name"
+        ShaderUniformValues shaderParameters;
 
         bool ssrEnabled = false;
         float ssrMaxDistance = 8.0f;   // max ray length in view-space units
@@ -86,6 +138,18 @@ namespace doriax{
         float ssrIntensity = 1.0f;     // reflection strength multiplier
         float ssrBlur = 0.0f;          // glossy blur amount [0..1] (0 = sharp/mirror)
         int ssrDebugMode = 0;          // 0=off,1=reflection,2=normal,3=roughness,4=metallic,5=albedo,6=IBL specular
+
+        // glow around the bright parts of the image, run ahead of the post-process chain
+        bool bloomEnabled = false;
+        float bloomThreshold = 0.8f;   // linear brightness where the glow starts, 1 is white
+        float bloomKnee = 0.5f;        // soft start below the threshold, as a share of it
+        float bloomIntensity = 1.0f;   // strength of the glow added over the image
+        float bloomRadius = 0.7f;      // 0 keeps the glow tight, 1 spreads it wide
+
+        // float scene color, then exposure and a tone curve before the post-process passes
+        bool hdrEnabled = false;
+        float exposure = 1.0f;
+        ToneMapping toneMapping = ToneMapping::NONE;
 
         // Initial physics gravity. The live value is owned by PhysicsSystem (it must be pushed
         // to the Box2D/Jolt worlds on change); this is the default it initializes from.
@@ -100,8 +164,7 @@ namespace doriax{
         unsigned int fixedResolutionHeight = 360;
         TextureFilter fixedResolutionFilter = TextureFilter::NEAREST;
 
-        // scene-wide custom shaders, used when a component's customShader is empty
-        // (project-relative base or "a.vert|b.frag"; empty = engine built-in)
+        // scene default shader files; empty for the built-in
         std::string defaultMeshShader;
         std::string defaultUIShader;
         std::string defaultSkyShader;
@@ -109,7 +172,7 @@ namespace doriax{
         std::string defaultLinesShader;
         std::string defaultWaterShader;
 
-        // custom block values of the default shaders, under the inheriting components' own
+        // parameter values of the default shaders, under the inheriting components' own
         ShaderUniformValues defaultMeshShaderUniforms;
         ShaderUniformValues defaultUIShaderUniforms;
         ShaderUniformValues defaultSkyShaderUniforms;

@@ -13,6 +13,8 @@
 #include "io/FileData.h"
 #include "io/UserSettings.h"
 
+#include <memory>
+
 using namespace doriax;
 
 void LuaBinding::registerIOClasses(lua_State *L){
@@ -29,15 +31,18 @@ void LuaBinding::registerIOClasses(lua_State *L){
     luabridge::getGlobalNamespace(L)
         .beginClass<FileData>("FileData")
         .addStaticFunction("newFile", 
-            luabridge::overload<bool>(&FileData::newFile),
-            luabridge::overload<const char*, bool>(&FileData::newFile))
+            [] () { return std::shared_ptr<FileData>(FileData::newFile()); },
+            [] (bool useHandle) { return std::shared_ptr<FileData>(FileData::newFile(useHandle)); },
+            [] (const char* aFilename) { return std::shared_ptr<FileData>(FileData::newFile(aFilename)); },
+            [] (const char* aFilename, bool useHandle) { return std::shared_ptr<FileData>(FileData::newFile(aFilename, useHandle)); })
         .addStaticFunction("getBaseDir", &FileData::getBaseDir)
         .addStaticFunction("getFilePathExtension", &FileData::getFilePathExtension)
         .addStaticFunction("getSystemPath", &FileData::getSystemPath)
         .addFunction("read8", &FileData::read8)
         .addFunction("read16", &FileData::read16)
         .addFunction("read32", &FileData::read32)
-        .addFunction("eof", &FileData::eof)
+        // a number would always be true in Lua, even 0
+        .addFunction("eof", [] (FileData& self) -> bool { return self.eof() != 0; })
         //.addFunction("read", &FileData::read) //TODO: read and write data in Lua
         //.addFunction("write", &FileData::write)
         .addFunction("length", &FileData::length)
@@ -51,7 +56,7 @@ void LuaBinding::registerIOClasses(lua_State *L){
 
     luabridge::getGlobalNamespace(L)
         .deriveClass<File, FileData>("File")
-        .addConstructor<void(), void(const char*, bool)> ()
+        .addConstructor<void(), void(const char*), void(const char*, bool)> ()
         .addFunction("open", &File::open)
         .addFunction("flush", &File::flush)
         .addFunction("close", &File::close)

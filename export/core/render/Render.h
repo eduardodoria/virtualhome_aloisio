@@ -46,8 +46,8 @@ namespace doriax{
         DEPTH,
         GBUFFER,    // mesh geometry pass: MRT packed depth + view-space normal/roughness/metallic (SSR)
         UI,
-        SSAO,       // fullscreen screen-space ambient occlusion pass
-        SSAO_BLUR,  // fullscreen depth-aware blur of the SSAO result
+        GTAO,       // fullscreen ground truth ambient occlusion pass
+        GTAO_BLUR,  // fullscreen depth-aware blur of the GTAO result
         SSR,        // fullscreen screen-space reflections pass
         SSR_BLUR,   // fullscreen premultiplied blur of the SSR result (glossy)
         COMPOSITE,  // fullscreen composite of scene color + SSR reflections
@@ -57,7 +57,10 @@ namespace doriax{
         POSTPROCESS, // fullscreen user post-process pass
         WATER,      // water surface displaced by Gerstner waves
         UNDERWATER, // fullscreen fade of the scene seen from inside a water
-        PROBE_FILTER // reflection probe capture prefiltered into roughness mip levels
+        PROBE_FILTER, // reflection probe capture prefiltered into roughness mip levels
+        BLOOM_DOWNSAMPLE, // bright parts of the scene color, one half-size level down the bloom chain
+        BLOOM_UPSAMPLE,   // one bloom level spread over the next larger, or the glow over the scene
+        TONEMAP           // exposure and a tone curve from the scene color to the screen
     };
 
     enum class AttributeType{
@@ -119,10 +122,7 @@ namespace doriax{
         FS_REFLECTION_PROBE,
         FS_FOG,
         FS_MIRROR,
-        VS_SHADOWS,
         FS_SHADOWS,
-        FS_SHADOW_PROJECTION,
-        FS_POINT_SHADOWS,
         SKY_VS_PARAMS,
         SKY_FS_PARAMS,
         DEPTH_VS_PARAMS,
@@ -141,8 +141,8 @@ namespace doriax{
         TERRAIN_VS_PARAMS,
         DEPTH_TERRAIN_VS_PARAMS,
         FS_TERRAIN_LAYERS,
-        SSAO_FS_PARAMS,
-        SSAO_BLUR_FS_PARAMS,
+        GTAO_FS_PARAMS,
+        GTAO_BLUR_FS_PARAMS,
         SSR_FS_PARAMS,
         SSR_BLUR_FS_PARAMS,
         COMPOSITE_FS_PARAMS,
@@ -152,7 +152,10 @@ namespace doriax{
         WATER_VS_PARAMS,
         WATER_FS_PARAMS,
         UNDERWATER_FS_PARAMS,
-        PROBE_FILTER_FS_PARAMS
+        PROBE_FILTER_FS_PARAMS,
+        BLOOM_DOWNSAMPLE_FS_PARAMS,
+        BLOOM_UPSAMPLE_FS_PARAMS,
+        TONEMAP_FS_PARAMS
     };
 
     enum class StorageBufferType{
@@ -180,8 +183,7 @@ namespace doriax{
         BLENDMAP2,
         TERRAINDETAIL,
         DEPTHTEXTURE,
-        SSAOTEXTURE,
-        NOISETEXTURE,
+        GTAOTEXTURE,
         SCENECOLORTEXTURE,
         SSRTEXTURE,
         GBUFFERTEXTURE,      // view-space normal (rg, octahedral) + roughness (b) + metallic (a)
@@ -194,7 +196,9 @@ namespace doriax{
         WATERREFRACTION,     // copy of the scene drawn before the water
         WATEREXCLUSION,      // hull maps of the volumes keeping the water out
         PROBESOURCE,         // reflection probe capture read by the prefilter
-        WATERWAKE            // foam and waves left by moving water exclusions
+        WATERWAKE,           // foam and waves left by moving water exclusions
+        BLOOMTEXTURE,        // the bloom level a level spreads over, or the scene under the glow
+        SKYCAPTURE           // a shader sky's last capture, which its hooks read back
     };
 
     enum class TextureType {
@@ -221,7 +225,8 @@ namespace doriax{
     enum class ColorFormat{
         RED,
         RGBA,
-        RED16 // single channel, 16-bit unsigned normalized (2 bytes/texel)
+        RED16, // single channel, 16-bit unsigned normalized (2 bytes/texel)
+        RGBA16F // four channels, 16-bit float, for HDR render targets
     };
 
     enum class TextureFilter{
@@ -258,7 +263,8 @@ namespace doriax{
         PIP_ZPREPASS    = 1 << 8, // depth only, into the swapchain color pass ahead of its opaque draws
         PIP_ZPREPASS_RTT = 1 << 9, // same into an offscreen color pass
         PIP_RTT_NOBLEND = 1 << 10, // offscreen, replaces the color without blending
-        PIP_RTT_COLORONLY = 1 << 11 // same into a pass with no depth attachment
+        PIP_RTT_COLORONLY = 1 << 11, // same into a pass with no depth attachment
+        PIP_DEFAULT_NOBLEND = 1 << 12 // swapchain, replaces the color without blending
     };
 
     //-------Start shader definition--------

@@ -11,6 +11,7 @@
 #include "render/SystemRender.h"
 #include "script/LuaBinding.h"
 #include "manager/SceneManager.h"
+#include "networking/Network.h"
 #include "subsystem/AudioSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "subsystem/RenderSystem.h"
@@ -36,8 +37,13 @@
 #include "sokol_time.h"
 
 #include <algorithm>
+#include <cmath>
 
 using namespace doriax;
+
+static constexpr double UI_NAVIGATION_DELAY = 0.4;
+static constexpr double UI_NAVIGATION_RATE = 0.1;
+static constexpr int UI_KEYBOARD = -1; // submit source that isn't a gamepad
 
 // thread_local cannot be a data member of a DLL-exported class (MSVC C2492).
 // Keep the TLS counter as file-local storage and expose it via a plain function.
@@ -71,6 +77,12 @@ bool Engine::allowEventsOutCanvas = false;
 bool Engine::ignoreEventsHandledByUI = true;
 
 bool Engine::uiEventReceived = false;
+
+NavigationDirection Engine::heldNavigation = NavigationDirection::NONE;
+double Engine::navigationRepeatTime = 0;
+std::unordered_map<int, Engine::StickNavigation> Engine::stickNavigation;
+Engine::SubmitSource Engine::submitSource = {false, UI_KEYBOARD, 0};
+std::set<std::pair<int, int>> Engine::navigationSources;
 
 uint64_t Engine::lastTime = 0;
 double Engine::updateTimeCount = 0;
@@ -260,8 +272,12 @@ void Engine::removeScene(Scene* scene){
         }
     }
 
-    if (unlinked)
-        scene->getSystem<UISystem>()->resetButtonStates();
+    if (unlinked){
+        std::shared_ptr<UISystem> uisystem = scene->getSystem<UISystem>();
+        uisystem->resetButtonStates();
+        // shown again by the next key or gamepad press, or a setFocus before it comes back
+        uisystem->hideFocus();
+    }
 
     if (Engine::isAsyncThread())
         drawSemaphore.release();
@@ -371,6 +387,9 @@ void Engine::pauseGameEvents(bool pause) {
 }
 
 void Engine::includeScene(size_t index, Scene* scene){
+    // a scene that ran before may still hold a button its release never reached
+    scene->getSystem<UISystem>()->resetButtonStates();
+
     if (viewLoaded){
         scene->load();
         scene->updateCameraSize();
@@ -568,7 +587,8 @@ Platform Engine::getPlatform(){
 }
 
 GraphicBackend Engine::getGraphicBackend(){
-#if defined(SOKOL_GLCORE)
+// a headless server loads the shaders of an OpenGL export and draws none
+#if defined(SOKOL_GLCORE) || defined(DORIAX_HEADLESS)
     return GraphicBackend::GLCORE;
 #elif defined(SOKOL_GLES3)
     return GraphicBackend::GLES3;
@@ -821,6 +841,7 @@ void Engine::removeSubscriptionsByTag(const std::string& substring) {
     AdMob::removeSubscriptionsByTag(substring);
     InAppPurchase::removeSubscriptionsByTag(substring);
     WebPortal::removeSubscriptionsByTag(substring);
+    Network::removeSubscriptionsByTag(substring);
 }
 
 void Engine::clearAllSubscriptions(bool includeLifecycle) {
@@ -855,6 +876,7 @@ void Engine::clearAllSubscriptions(bool includeLifecycle) {
     AdMob::clearSubscriptions();
     InAppPurchase::clearSubscriptions();
     WebPortal::clearSubscriptions();
+    Network::clearSubscriptions();
 
     if (includeLifecycle) {
         onViewLoaded.clear();
@@ -864,6 +886,9 @@ void Engine::clearAllSubscriptions(bool includeLifecycle) {
         onPause.clear();
         onResume.clear();
         onShutdown.clear();
+
+        // the project stopped, its connections end with it
+        Network::reset();
     }
 }
 
@@ -1124,6 +1149,7 @@ void Engine::runFrame(bool draw){
 
     // async uploads of the last frame, while the scenes that queued them still exist
     SystemRender::executeQueue();
+    TexturePool::beginFrame();
 
     frameRunning = true;
 
@@ -1131,6 +1157,9 @@ void Engine::runFrame(bool draw){
     AdMob::dispatchEvents();
     InAppPurchase::dispatchEvents();
     WebPortal::dispatchEvents();
+
+    // what the peers sent since the last frame
+    Network::update();
 
     // a transition requested during the last frame; one requested by its factory waits again
     SceneManager::applyPendingLoad();
@@ -1194,12 +1223,16 @@ void Engine::runFrame(bool draw){
 
         // 2) Variable-timestep phase. Runs exactly once per frame with the real frame delta.
         //    Used for animation, input, UI, and any subsystem overriding update().
+        repeatNavigation(frameDelta);
         Engine::onUpdate.call();
         for (int i = 0; i < scenes.size(); i++) {
             scenes[i]->update(frameDelta);
         }
         Engine::onPostUpdate.call();
     }
+
+    // RPCs of this frame leave now, not with the next one
+    Network::flush();
 
     if (draw){
         Engine::onDraw.call();
@@ -1296,6 +1329,8 @@ void Engine::systemShutdown(){
     InAppPurchase::reset();
     WebPortal::clearSubscriptions();
     WebPortal::reset();
+    Network::clearSubscriptions();
+    Network::reset();
 
     LuaBinding::cleanup();
 
@@ -1303,13 +1338,14 @@ void Engine::systemShutdown(){
 }
 
 void Engine::systemPause(){
-    AudioSystem::pauseAll();
+    // first, so audio the game pauses here stays paused after the resume
     Engine::onPause.call();
+    AudioSystem::systemPause();
     paused = true;
 }
 
 void Engine::systemResume(){
-    AudioSystem::resumeAll();
+    AudioSystem::systemResume();
     Engine::onResume.call();
     paused = false;
 }
@@ -1544,12 +1580,219 @@ void Engine::systemMouseLeave(){
     //-----------------
 }
 
+static bool isSubmitKey(int key){
+    return key == D_KEY_ENTER || key == D_KEY_KP_ENTER || key == D_KEY_SPACE;
+}
+
+static NavigationDirection getKeyNavigation(int key, int mods){
+    switch (key){
+        case D_KEY_UP: return NavigationDirection::UP;
+        case D_KEY_DOWN: return NavigationDirection::DOWN;
+        case D_KEY_LEFT: return NavigationDirection::LEFT;
+        case D_KEY_RIGHT: return NavigationDirection::RIGHT;
+        case D_KEY_TAB: return (mods & D_MODIFIER_SHIFT) ? NavigationDirection::PREVIOUS : NavigationDirection::NEXT;
+        default: return NavigationDirection::NONE;
+    }
+}
+
+// past 0.5 to start and 0.3 to keep the same way, so it doesn't flicker
+static NavigationDirection getStickNavigation(int gamepad, NavigationDirection current){
+    float x = Input::getGamepadAxis(gamepad, D_GAMEPAD_AXIS_LEFT_X);
+    float y = Input::getGamepadAxis(gamepad, D_GAMEPAD_AXIS_LEFT_Y);
+
+    NavigationDirection direction;
+    if (std::abs(x) > std::abs(y))
+        direction = (x > 0) ? NavigationDirection::RIGHT : NavigationDirection::LEFT;
+    else
+        direction = (y > 0) ? NavigationDirection::DOWN : NavigationDirection::UP;
+
+    float threshold = (direction == current) ? 0.3f : 0.5f;
+    return (std::max(std::abs(x), std::abs(y)) > threshold) ? direction : NavigationDirection::NONE;
+}
+
+static NavigationDirection getDpadNavigation(int button){
+    switch (button){
+        case D_GAMEPAD_BUTTON_DPAD_UP: return NavigationDirection::UP;
+        case D_GAMEPAD_BUTTON_DPAD_DOWN: return NavigationDirection::DOWN;
+        case D_GAMEPAD_BUTTON_DPAD_LEFT: return NavigationDirection::LEFT;
+        case D_GAMEPAD_BUTTON_DPAD_RIGHT: return NavigationDirection::RIGHT;
+        default: return NavigationDirection::NONE;
+    }
+}
+
+// a text edit being typed in, in any scene, keeps the arrows and the submit keys
+bool Engine::isTypingInUI(Scene* except){
+    for (Scene* scene : getScenesSnapshot()){
+        if (scene != except && canSendUIEvents(scene) && scene->getSystem<UISystem>()->isTextEditTyping())
+            return true;
+    }
+    return false;
+}
+
+// the topmost scene with a focusable button takes it
+Scene* Engine::getNavigationScene(){
+    std::vector<Scene*> snapshot = getScenesSnapshot();
+    for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it){
+        if (canSendUIEvents(*it) && (*it)->getSystem<UISystem>()->hasNavigationTargets())
+            return *it;
+    }
+    return nullptr;
+}
+
+bool Engine::navigateUI(NavigationDirection direction){
+    if (direction == NavigationDirection::NONE || isTypingInUI())
+        return false;
+
+    Scene* scene = getNavigationScene();
+    return scene && scene->getSystem<UISystem>()->eventOnNavigate(direction);
+}
+
+bool Engine::holdNavigation(NavigationDirection direction){
+    if (!navigateUI(direction))
+        return false;
+
+    heldNavigation = direction;
+    navigationRepeatTime = UI_NAVIGATION_DELAY;
+    return true;
+}
+
+// a d-pad or a captured left stick of any gamepad still points that way
+bool Engine::isNavigationHeld(NavigationDirection direction){
+    for (size_t i = 0; i < Input::numGamepads(); i++){
+        int gamepad = Input::getGamepadId(i);
+        const StickNavigation& stick = stickNavigation[gamepad];
+        if (stick.captured && stick.direction == direction)
+            return true;
+
+        for (int button = D_GAMEPAD_BUTTON_DPAD_UP; button <= D_GAMEPAD_BUTTON_DPAD_LEFT; button++){
+            if (getDpadNavigation(button) == direction && Input::isGamepadButtonPressed(gamepad, button))
+                return true;
+        }
+    }
+    return false;
+}
+
+// the left stick works as a d-pad, and its axes are the UI's while it moves the focus
+bool Engine::updateStickNavigation(int gamepad){
+    StickNavigation stick = stickNavigation[gamepad];
+    NavigationDirection direction = getStickNavigation(gamepad, stick.direction);
+    if (direction == stick.direction)
+        return stick.captured;
+
+    bool captured = (direction != NavigationDirection::NONE) && holdNavigation(direction);
+    stickNavigation[gamepad] = {direction, captured};
+
+    if (captured && !stick.captured && ignoreEventsHandledByUI){
+        // gameplay sees it let go while the UI has it
+        Engine::onGamepadAxisMove.call(gamepad, D_GAMEPAD_AXIS_LEFT_X, 0.0f);
+        Engine::onGamepadAxisMove.call(gamepad, D_GAMEPAD_AXIS_LEFT_Y, 0.0f);
+    }else if (!captured && stick.captured && direction != NavigationDirection::NONE){
+        // no menu takes it anymore
+        releaseStick(gamepad);
+    }
+
+    // the centering event is still the UI's, and a released stick was just sent
+    return captured || stick.captured;
+}
+
+// gameplay gets the stick back as it is now
+void Engine::releaseStick(int gamepad){
+    stickNavigation[gamepad].captured = false;
+
+    if (ignoreEventsHandledByUI){
+        Engine::onGamepadAxisMove.call(gamepad, D_GAMEPAD_AXIS_LEFT_X, Input::getGamepadAxis(gamepad, D_GAMEPAD_AXIS_LEFT_X));
+        Engine::onGamepadAxisMove.call(gamepad, D_GAMEPAD_AXIS_LEFT_Y, Input::getGamepadAxis(gamepad, D_GAMEPAD_AXIS_LEFT_Y));
+    }
+}
+
+void Engine::repeatNavigation(double dt){
+    if (heldNavigation == NavigationDirection::NONE)
+        return;
+
+    if (!isNavigationHeld(heldNavigation)){
+        // a stick still held on the menu takes over from a released d-pad
+        heldNavigation = NavigationDirection::NONE;
+        navigationRepeatTime = UI_NAVIGATION_DELAY;
+        for (const auto& entry : stickNavigation){
+            if (entry.second.captured)
+                heldNavigation = entry.second.direction;
+        }
+        if (heldNavigation == NavigationDirection::NONE)
+            return;
+    }
+
+    navigationRepeatTime -= dt;
+    if (navigationRepeatTime <= 0){
+        navigationRepeatTime = UI_NAVIGATION_RATE;
+        if (!navigateUI(heldNavigation)){
+            heldNavigation = NavigationDirection::NONE;
+
+            // the menu is gone, so a stick held on it goes back to gameplay
+            std::vector<int> captured;
+            for (const auto& entry : stickNavigation){
+                if (entry.second.captured)
+                    captured.push_back(entry.first);
+            }
+            for (int gamepad : captured)
+                releaseStick(gamepad);
+        }
+    }
+}
+
+bool Engine::pressSubmit(int gamepad, int button, bool repeat){
+    // a new press from the one holding it means its release got lost
+    if (!repeat && submitSource.held && submitSource.gamepad == gamepad && submitSource.button == button)
+        releaseSubmit(gamepad, button, false);
+
+    // the UI keeps the submit keys while a button is held down
+    if (submitSource.held)
+        return true;
+    if (repeat || isTypingInUI())
+        return false;
+
+    Scene* scene = getNavigationScene();
+    if (scene && scene->getSystem<UISystem>()->eventOnSubmitDown()){
+        submitSource = {true, gamepad, button};
+        return true;
+    }
+    return false;
+}
+
+// a scene that stopped taking input lets go without a click
+bool Engine::releaseSubmit(int gamepad, int button, bool click){
+    if (!submitSource.held || submitSource.gamepad != gamepad || submitSource.button != button)
+        return false;
+
+    submitSource.held = false;
+    for (Scene* scene : getScenesSnapshot()){
+        std::shared_ptr<UISystem> uisystem = scene->getSystem<UISystem>();
+        bool released = (click && canSendUIEvents(scene)) ? uisystem->eventOnSubmitUp() : uisystem->eventOnSubmitCancel();
+        if (released)
+            break;
+    }
+    return true;
+}
+
 void Engine::systemKeyDown(int key, bool repeat, int mods){
     //-----------------
     Input::addKeyPressed(key);
     if (mods != 0)
         Input::setModifiers(mods);
-    Engine::onKeyDown.call(key, repeat, mods);
+
+    if (isSubmitKey(key)){
+        uiEventReceived = pressSubmit(UI_KEYBOARD, key, repeat);
+    }else{
+        uiEventReceived = navigateUI(getKeyNavigation(key, mods));
+        // a key held since before the menu still lets go in gameplay
+        if (!uiEventReceived)
+            navigationSources.erase({UI_KEYBOARD, key});
+        else if (!repeat)
+            navigationSources.insert({UI_KEYBOARD, key});
+    }
+
+    if (!ignoreEventsHandledByUI || !uiEventReceived)
+        Engine::onKeyDown.call(key, repeat, mods);
+    uiEventReceived = false;
 
     for (Scene* scene : getScenesSnapshot()){
         if (canSendUIEvents(scene))
@@ -1562,7 +1805,15 @@ void Engine::systemKeyUp(int key, bool repeat, int mods){
     //-----------------
     Input::releaseKeyPressed(key);
     Input::setModifiers(mods); // Now it can be 0
-    Engine::onKeyUp.call(key, repeat, mods);
+
+    if (isSubmitKey(key))
+        uiEventReceived = releaseSubmit(UI_KEYBOARD, key, true);
+    else
+        uiEventReceived = navigationSources.erase({UI_KEYBOARD, key}) > 0;
+
+    if (!ignoreEventsHandledByUI || !uiEventReceived)
+        Engine::onKeyUp.call(key, repeat, mods);
+    uiEventReceived = false;
     //-----------------
 }
 
@@ -1585,6 +1836,10 @@ void Engine::systemGamepadConnect(int gamepad, const std::string& name){
 void Engine::systemGamepadDisconnect(int gamepad){
     //-----------------
     Input::removeGamepad(gamepad);
+    stickNavigation.erase(gamepad);
+    for (int button = D_GAMEPAD_BUTTON_DPAD_UP; button <= D_GAMEPAD_BUTTON_DPAD_LEFT; button++)
+        navigationSources.erase({gamepad, button});
+    releaseSubmit(gamepad, D_GAMEPAD_BUTTON_A, false);
     Engine::onGamepadDisconnect.call(gamepad);
     //-----------------
 }
@@ -1592,20 +1847,45 @@ void Engine::systemGamepadDisconnect(int gamepad){
 void Engine::systemGamepadButtonDown(int gamepad, int button){
     //-----------------
     Input::addGamepadButtonPressed(gamepad, button);
-    Engine::onGamepadButtonDown.call(gamepad, button);
+
+    if (button == D_GAMEPAD_BUTTON_A){
+        uiEventReceived = pressSubmit(gamepad, button, false);
+    }else{
+        uiEventReceived = holdNavigation(getDpadNavigation(button));
+        if (!uiEventReceived)
+            navigationSources.erase({gamepad, button});
+        else
+            navigationSources.insert({gamepad, button});
+    }
+
+    if (!ignoreEventsHandledByUI || !uiEventReceived)
+        Engine::onGamepadButtonDown.call(gamepad, button);
+    uiEventReceived = false;
     //-----------------
 }
 
 void Engine::systemGamepadButtonUp(int gamepad, int button){
     //-----------------
     Input::releaseGamepadButtonPressed(gamepad, button);
-    Engine::onGamepadButtonUp.call(gamepad, button);
+
+    if (button == D_GAMEPAD_BUTTON_A)
+        uiEventReceived = releaseSubmit(gamepad, button, true);
+    else
+        uiEventReceived = navigationSources.erase({gamepad, button}) > 0;
+
+    if (!ignoreEventsHandledByUI || !uiEventReceived)
+        Engine::onGamepadButtonUp.call(gamepad, button);
+    uiEventReceived = false;
     //-----------------
 }
 
 void Engine::systemGamepadAxisMove(int gamepad, int axis, float value){
     //-----------------
     Input::setGamepadAxisValue(gamepad, axis, value);
-    Engine::onGamepadAxisMove.call(gamepad, axis, value);
+
+    uiEventReceived = (axis == D_GAMEPAD_AXIS_LEFT_X || axis == D_GAMEPAD_AXIS_LEFT_Y) && updateStickNavigation(gamepad);
+    if (!ignoreEventsHandledByUI || !uiEventReceived)
+        Engine::onGamepadAxisMove.call(gamepad, axis, value);
+    uiEventReceived = false;
     //-----------------
 }

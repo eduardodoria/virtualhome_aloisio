@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ShaderDataSerializer.h"
+#include "ShaderParameters.h"
 
 #include "io/Data.h"
 #include "io/File.h"
@@ -18,18 +19,21 @@ constexpr uint32_t SDAT_MAGIC = 0x54414453; // 'S''D''A''T' little-endian
 // Serialization format version of the .sdat blob. Bump only when the on-disk
 // layout changes. To invalidate caches after a shader *source* change, bump the
 // cache directory version in App::getUserShaderCacheDir() instead.
-constexpr uint32_t SDAT_VERSION = 1;
+// v2 adds the declared shader parameters, v3 the shader flags.
+constexpr uint32_t SDAT_VERSION = 3;
 
 // Sanity limits to guard against malformed files
 constexpr uint32_t kMaxString = 32u * 1024u * 1024u; // 32MB
 constexpr uint32_t kMaxStages = 16;
 constexpr uint32_t kMaxAttributes = 64;
 constexpr uint32_t kMaxUniformBlocks = 32;
-constexpr uint32_t kMaxUniforms = 128;
+// a block of floats, as the generated parameter blocks are, fits 4 KB within GL's 16 KB minimum
+constexpr uint32_t kMaxUniforms = 1024;
 constexpr uint32_t kMaxStorageBuffers = 32;
 constexpr uint32_t kMaxTextures = 64;
 constexpr uint32_t kMaxSamplers = 64;
 constexpr uint32_t kMaxTextureSamplerPairs = 64;
+constexpr uint32_t kMaxParameters = 1024;
 
 class ShaderDataSerializerHelper {
 public:
@@ -45,6 +49,9 @@ public:
 
     template <typename Writer>
     static void writeI32(Writer& out, int32_t v);
+
+    template <typename Writer>
+    static void writeFloat(Writer& out, float v);
 
     template <typename Writer>
     static void writeU8(Writer& out, uint8_t v);
@@ -65,6 +72,7 @@ public:
     static bool readU32(FileData& in, uint32_t& v);
     static bool readU64(FileData& in, uint64_t& v);
     static bool readI32(FileData& in, int32_t& v);
+    static bool readFloat(FileData& in, float& v);
     static bool readU8(FileData& in, uint8_t& v);
     static bool readBool(FileData& in, bool& v);
     static bool readString(FileData& in, std::string& s);
@@ -117,6 +125,13 @@ void ShaderDataSerializerHelper::writeU64(Writer& out, uint64_t v) {
 template <typename Writer>
 void ShaderDataSerializerHelper::writeI32(Writer& out, int32_t v) {
     writeU32(out, static_cast<uint32_t>(v));
+}
+
+template <typename Writer>
+void ShaderDataSerializerHelper::writeFloat(Writer& out, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    writeU32(out, bits);
 }
 
 template <typename Writer>
@@ -230,6 +245,30 @@ void ShaderDataSerializerHelper::writeShaderData(Writer& out, uint64_t shaderKey
             writeString(out, p.samplerName);
             writeU32(out, static_cast<uint32_t>(p.slot));
         }
+    }
+
+    writeU32(out, static_cast<uint32_t>(shaderData.parameters.size()));
+    for (const auto& parameter : shaderData.parameters) {
+        writeU32(out, static_cast<uint32_t>(parameter.stage));
+        writeString(out, parameter.member);
+        writeU32(out, static_cast<uint32_t>(parameter.scope));
+        writeString(out, parameter.collection);
+        writeString(out, parameter.name);
+        writeU32(out, static_cast<uint32_t>(parameter.type));
+        writeFloat(out, parameter.defaultValue.x);
+        writeFloat(out, parameter.defaultValue.y);
+        writeFloat(out, parameter.defaultValue.z);
+        writeFloat(out, parameter.defaultValue.w);
+    }
+    writeU32(out, shaderData.flags);
+    writeU32(out, static_cast<uint32_t>(shaderData.textureParameters.size()));
+    for (const auto& texture : shaderData.textureParameters) {
+        writeU32(out, static_cast<uint32_t>(texture.stage));
+        writeString(out, texture.name);
+        writeU32(out, static_cast<uint32_t>(texture.type));
+        writeU32(out, static_cast<uint32_t>(texture.defaultTexture));
+        writeU32(out, static_cast<uint32_t>(texture.filter));
+        writeU32(out, static_cast<uint32_t>(texture.wrap));
     }
 }
 
@@ -354,6 +393,31 @@ nlohmann::json ShaderDataSerializerHelper::shaderDataToJson(uint64_t shaderKey, 
         root["stages"].push_back(stageJson);
     }
 
+    root["flags"] = shaderData.flags;
+    root["textureParameters"] = nlohmann::json::array();
+    for (const auto& texture : shaderData.textureParameters) {
+        root["textureParameters"].push_back({
+            {"stage", shaderStageName(texture.stage)},
+            {"name", texture.name},
+            {"type", static_cast<uint32_t>(texture.type)},
+            {"default", static_cast<uint32_t>(texture.defaultTexture)},
+            {"filter", static_cast<uint32_t>(texture.filter)},
+            {"wrap", static_cast<uint32_t>(texture.wrap)}
+        });
+    }
+    root["parameters"] = nlohmann::json::array();
+    for (const auto& parameter : shaderData.parameters) {
+        root["parameters"].push_back({
+            {"stage", shaderStageName(parameter.stage)},
+            {"member", parameter.member},
+            {"scope", ShaderParameters::getScopeName(parameter.scope)},
+            {"collection", parameter.collection},
+            {"name", parameter.name},
+            {"type", static_cast<uint32_t>(parameter.type)},
+            {"default", {parameter.defaultValue.x, parameter.defaultValue.y, parameter.defaultValue.z, parameter.defaultValue.w}}
+        });
+    }
+
     return root;
 }
 
@@ -389,6 +453,13 @@ bool ShaderDataSerializerHelper::readI32(FileData& in, int32_t& v) {
     return true;
 }
 
+bool ShaderDataSerializerHelper::readFloat(FileData& in, float& v) {
+    uint32_t bits = 0;
+    if (!readU32(in, bits)) return false;
+    memcpy(&v, &bits, sizeof(v));
+    return true;
+}
+
 bool ShaderDataSerializerHelper::readU8(FileData& in, uint8_t& v) {
     return in.read(&v, sizeof(v)) == sizeof(v);
 }
@@ -419,6 +490,24 @@ bool ShaderDataSerializerHelper::readString(FileData& in, std::string& s) {
 
     s.resize(len);
     return in.read((unsigned char*)&s[0], len) == len;
+}
+
+bool ShaderDataSerializer::validate(const ShaderData& shaderData, std::string* err) {
+    if (shaderData.stages.size() > kMaxStages)
+        return ShaderDataSerializerHelper::setErr(err, "Too many shader stages");
+    if (shaderData.parameters.size() > kMaxParameters)
+        return ShaderDataSerializerHelper::setErr(err, "Too many shader parameters (limit " + std::to_string(kMaxParameters) + ")");
+    for (const ShaderStage& stage : shaderData.stages) {
+        if (stage.attributes.size() > kMaxAttributes || stage.uniformblocks.size() > kMaxUniformBlocks ||
+            stage.storagebuffers.size() > kMaxStorageBuffers || stage.textures.size() > kMaxTextures ||
+            stage.samplers.size() > kMaxSamplers || stage.textureSamplerPairs.size() > kMaxTextureSamplerPairs)
+            return ShaderDataSerializerHelper::setErr(err, "Too many inputs in a shader stage");
+        for (const ShaderUniformBlock& block : stage.uniformblocks) {
+            if (block.uniforms.size() > kMaxUniforms)
+                return ShaderDataSerializerHelper::setErr(err, "Too many members in " + block.name + " (limit " + std::to_string(kMaxUniforms) + ")");
+        }
+    }
+    return true;
 }
 
 bool ShaderDataSerializer::writeToFile(const std::string& filepath, uint64_t shaderKey, const ShaderData& shaderData, std::string* err) {
@@ -489,7 +578,7 @@ bool ShaderDataSerializerHelper::readShaderData(FileData& in, const std::string&
         return setErr(err, "Invalid SDAT magic: " + filepath);
     }
 
-    if (version != SDAT_VERSION) {
+    if (version < 1 || version > SDAT_VERSION) {
         return setErr(err, "Unsupported SDAT version: " + filepath);
     }
 
@@ -749,6 +838,61 @@ bool ShaderDataSerializerHelper::readShaderData(FileData& in, const std::string&
         }
 
         tmp.stages.push_back(stage);
+    }
+
+    if (version >= 2) {
+        uint32_t parameterCount = 0;
+        if (!readU32(in, parameterCount)) {
+            return setErr(err, "Failed to read parameter count: " + filepath);
+        }
+        if (parameterCount > kMaxParameters) {
+            return setErr(err, "Too many parameters in file: " + filepath);
+        }
+        tmp.parameters.reserve(parameterCount);
+        for (uint32_t p = 0; p < parameterCount; p++) {
+            ShaderParameterInfo parameter;
+            uint32_t stage = 0;
+            uint32_t scope = 0;
+            uint32_t type = 0;
+            Vector4& value = parameter.defaultValue;
+            if (!readU32(in, stage) || !readString(in, parameter.member) || !readU32(in, scope) ||
+                !readString(in, parameter.collection) || !readString(in, parameter.name) || !readU32(in, type) ||
+                !readFloat(in, value.x) || !readFloat(in, value.y) || !readFloat(in, value.z) || !readFloat(in, value.w)) {
+                return setErr(err, "Failed to read parameter: " + filepath);
+            }
+            parameter.stage = static_cast<ShaderStageType>(stage);
+            parameter.scope = static_cast<ShaderParameterScope>(scope);
+            parameter.type = static_cast<ShaderUniformType>(type);
+            tmp.parameters.push_back(parameter);
+        }
+    }
+    if (version >= 3) {
+        uint32_t textureCount = 0;
+        if (!readU32(in, tmp.flags) || !readU32(in, textureCount)) {
+            return setErr(err, "Failed to read flags: " + filepath);
+        }
+        if (textureCount > kMaxParameters) {
+            return setErr(err, "Too many texture parameters in file: " + filepath);
+        }
+        tmp.textureParameters.reserve(textureCount);
+        for (uint32_t t = 0; t < textureCount; t++) {
+            ShaderTextureInfo texture;
+            uint32_t stage = 0;
+            uint32_t type = 0;
+            uint32_t defaultTexture = 0;
+            uint32_t filter = 0;
+            uint32_t wrap = 0;
+            if (!readU32(in, stage) || !readString(in, texture.name) || !readU32(in, type) || !readU32(in, defaultTexture) ||
+                !readU32(in, filter) || !readU32(in, wrap)) {
+                return setErr(err, "Failed to read texture parameter: " + filepath);
+            }
+            texture.stage = static_cast<ShaderStageType>(stage);
+            texture.type = static_cast<TextureType>(type);
+            texture.defaultTexture = static_cast<ShaderTextureDefault>(defaultTexture);
+            texture.filter = static_cast<TextureFilter>(filter);
+            texture.wrap = static_cast<TextureWrap>(wrap);
+            tmp.textureParameters.push_back(texture);
+        }
     }
 
     outShaderData = tmp;

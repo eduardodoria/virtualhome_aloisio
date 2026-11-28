@@ -88,6 +88,23 @@ namespace {
     }
 
 #ifdef DORIAX_PHYSICS_3D
+    // like setTransformWorldPose, leaving the rotation as it is
+    void setTransformWorldPosition(Scene* scene, Transform& transform, Vector3& position){
+        Vector3 localPosition = position;
+
+        Transform* parent = (transform.parent != NULL_ENTITY) ? scene->findComponent<Transform>(transform.parent) : NULL;
+        if (parent){
+            localPosition = parent->modelMatrix.inverse() * position;
+            position = parent->modelMatrix * localPosition;
+        }
+
+        if (transform.position != localPosition){
+            transform.position = localPosition;
+            transform.worldPosition = position;
+            transform.needUpdate = true;
+        }
+    }
+
     // Jolt's global allocator/factory/type registration is process-wide; run once
     // (the old per-constructor path re-created and leaked a Factory per scene).
     void ensureJoltGlobalInit(){
@@ -262,7 +279,46 @@ namespace {
         }
         return false;
     }
+
+    // characters collide as characters, not by inner bodies
+    class CharacterBodyFilter3D : public JPH::BodyFilter{
+    private:
+        Scene* scene;
+
+    public:
+        explicit CharacterBodyFilter3D(Scene* scene): scene(scene){
+        }
+
+        virtual bool ShouldCollideLocked(const JPH::Body &inBody) const override{
+            Character3DComponent* character = scene->findComponent<Character3DComponent>(static_cast<Entity>(inBody.GetUserData()));
+            return !character || !character->character || character->character->GetInnerBodyID() != inBody.GetID();
+        }
+    };
 #endif
+
+    // joins rects in a line along the axis (0 = x, 1 = y) that share the other axis span
+    std::vector<Rect> mergeRectsAlong(std::vector<Rect> rects, int axis){
+        const int other = 1 - axis;
+        // Rect [0..3] is x, y, width, height
+        std::sort(rects.begin(), rects.end(), [&](const Rect& a, const Rect& b){
+            return std::make_tuple(a[other], a[other + 2], a[axis]) < std::make_tuple(b[other], b[other + 2], b[axis]);
+        });
+
+        std::vector<Rect> merged;
+        for (const Rect& rect : rects){
+            if (!merged.empty()){
+                Rect& last = merged.back();
+                const float lastEnd = last[axis] + last[axis + 2];
+                if (last[other] == rect[other] && last[other + 2] == rect[other + 2] && rect[axis] <= lastEnd){
+                    last[axis + 2] = std::max(lastEnd, rect[axis] + rect[axis + 2]) - last[axis];
+                    continue;
+                }
+            }
+            merged.push_back(rect);
+        }
+
+        return merged;
+    }
 
 }
 
@@ -360,6 +416,20 @@ bool PhysicsSystem::getMeshConvexHull(Scene* scene, Entity entity, std::vector<V
     Log::warn("Cannot build a convex hull for entity %u without 3D physics", entity);
     return false;
 #endif
+}
+
+std::vector<Rect> PhysicsSystem::getTilemapCollisionRects(const TilemapComponent& tilemap){
+    std::vector<Rect> rects;
+    for (unsigned int i = 0; i < tilemap.numTiles; i++){
+        const TileData& tile = tilemap.tiles[i];
+        if (tile.rectId < 0 || (unsigned int)tile.rectId >= tilemap.numTilesRect || !tilemap.tilesRect[tile.rectId].collision)
+            continue;
+        if (tile.width > 0 && tile.height > 0)
+            rects.push_back(Rect(tile.position.x, tile.position.y, tile.width, tile.height));
+    }
+
+    // rows first, then rows of the same span on top of each other
+    return mergeRectsAlong(mergeRectsAlong(rects, 0), 1);
 }
 
 #ifdef DORIAX_PHYSICS_3D
@@ -503,6 +573,8 @@ PhysicsSystem::PhysicsSystem(Scene* scene): SubSystem(scene){
     contactListener3D = new JoltContactListener(scene, this);
     world3D.SetContactListener(contactListener3D);
 
+    characterListener3D = new JoltCharacterListener(scene, this);
+
     lock3DBodies = true;
 #endif
 }
@@ -513,6 +585,8 @@ void PhysicsSystem::ensureWorld2D(){
         return;
     }
 
+    b2SetLogCallback(Box2DAux::LogMessage);
+
     b2WorldDef worldDef = b2DefaultWorldDef();
     worldDef.gravity = {this->gravity2D.x, this->gravity2D.y};
     world2D = b2CreateWorld(&worldDef);
@@ -522,15 +596,38 @@ void PhysicsSystem::ensureWorld2D(){
         return;
     }
 
-    b2World_SetPreSolveCallback(world2D, Box2DAux::PreSolve, scene);
+    // a reused contact would skip preSolve2D and keep its old material
+    b2World_SetContactRecycleDistance(world2D, 0.0f);
+
+    b2World_SetPreSolveCallback(world2D, Box2DAux::PreSolve, Box2DAux::PreContinuous, scene);
     // TODO: could there be a performance issue by checking this often?
     b2World_SetCustomFilterCallback(world2D, Box2DAux::CollisionFilter, scene);
+}
+
+bool PhysicsSystem::isSteppingWorld2D() const{
+    return steppingWorld2D;
+}
+
+void PhysicsSystem::flushPendingDestroys2D(){
+    // joints first, a destroyed body takes its joints along
+    for (const b2JointId& jointId : pendingJointDestroy2D){
+        b2DestroyJoint(jointId);
+    }
+    pendingJointDestroy2D.clear();
+
+    for (const b2BodyId& bodyId : pendingBodyDestroy2D){
+        b2DestroyBody(bodyId);
+    }
+    pendingBodyDestroy2D.clear();
 }
 #endif
 
 PhysicsSystem::~PhysicsSystem(){
 #ifdef DORIAX_PHYSICS_3D
     flushPendingDestroys3D();
+    for (JPH::CharacterVirtual* character : characterCollision3D.mCharacters){
+        delete character;
+    }
 #endif
 #ifdef DORIAX_PHYSICS_2D
     if (b2World_IsValid(world2D)){
@@ -542,6 +639,7 @@ PhysicsSystem::~PhysicsSystem(){
 #ifdef DORIAX_PHYSICS_3D
     delete activationListener3D;
     delete contactListener3D;
+    delete characterListener3D;
 
     //delete world3D;
     // temp_allocator and job_system are process-shared singletons (see constructor); not owned here.
@@ -663,6 +761,30 @@ float PhysicsSystem::getPointsToMeterScale2D() const{
 void PhysicsSystem::setPointsToMeterScale2D(float pointsToMeterScale2D){
     this->pointsToMeterScale2D = pointsToMeterScale2D;
 }
+
+void PhysicsSystem::explode2D(Vector2 position, float radius, float falloff, float impulsePerLength){
+    explode2D(position, radius, falloff, impulsePerLength, 0xFFFF);
+}
+
+void PhysicsSystem::explode2D(Vector2 position, float radius, float falloff, float impulsePerLength, uint16_t maskBits){
+    if (!b2World_IsValid(world2D)){
+        return;
+    }
+
+    if (steppingWorld2D){
+        Log::error("Cannot explode while the 2D physics world is stepping");
+        return;
+    }
+
+    b2ExplosionDef explosionDef = b2DefaultExplosionDef();
+    explosionDef.maskBits = maskBits;
+    explosionDef.position = {position.x / pointsToMeterScale2D, position.y / pointsToMeterScale2D};
+    explosionDef.radius = radius / pointsToMeterScale2D;
+    explosionDef.falloff = falloff / pointsToMeterScale2D;
+    explosionDef.impulsePerLength = impulsePerLength;
+
+    b2World_Explode(world2D, &explosionDef);
+}
 #endif
 
 #ifdef DORIAX_PHYSICS_3D
@@ -675,9 +797,9 @@ bool PhysicsSystem::isLock3DBodies() const{
 }
 
 // The step wins over lock3DBodies: a script re-arming the flag from a callback would
-// otherwise restore the deadlock.
+// otherwise restore the deadlock. Activation and character callbacks too: Jolt may hold bodies.
 bool PhysicsSystem::useLockedInterfaces3D() const{
-    return lock3DBodies && !steppingWorld3D;
+    return lock3DBodies && !steppingWorld3D && !insideCallback3D;
 }
 
 JPH::BodyInterface& PhysicsSystem::getBodyInterface3D(){
@@ -711,6 +833,11 @@ void PhysicsSystem::flushPendingDestroys3D(){
         body_interface.DestroyBody(bodyId);
     }
     pendingBodyDestroy3D.clear();
+
+    for (JPH::CharacterVirtual* character : pendingCharacterDestroy3D){
+        delete character;
+    }
+    pendingCharacterDestroy3D.clear();
 }
 #endif
 
@@ -766,6 +893,22 @@ void PhysicsSystem::updateTransformFromBody3D(Entity entity, Body3DComponent& bo
     setTransformWorldPose(scene, *transform, position, rotation);
     body.syncedPosition = position;
     body.syncedRotation = rotation;
+}
+
+void PhysicsSystem::updateTransformFromCharacter3D(Entity entity, Character3DComponent& character, float alpha){
+    Transform* transform = scene->findComponent<Transform>(entity);
+    if (!transform || !character.character){
+        return;
+    }
+
+    JPH::RVec3 jPosition = character.character->GetPosition();
+    Vector3 position(jPosition.GetX(), jPosition.GetY(), jPosition.GetZ());
+    if (interpolation && alpha < 1.0f){
+        position = character.previousPosition.lerp(position, alpha);
+    }
+
+    setTransformWorldPosition(scene, *transform, position);
+    character.syncedPosition = position;
 }
 #endif
 
@@ -911,6 +1054,14 @@ void PhysicsSystem::applyBuoyancy3D(float dt){
 }
 #endif
 
+// The update loop retries a joint every step, so each wait only logs once
+void PhysicsSystem::logJointWait(bool& logged, const char* message){
+    if (!logged){
+        Log::error("%s", message);
+        logged = true;
+    }
+}
+
 #ifdef DORIAX_PHYSICS_2D
 bool PhysicsSystem::loadJoint2D(Entity entity, Joint2DComponent& joint){
     ensureWorld2D();
@@ -922,31 +1073,30 @@ bool PhysicsSystem::loadJoint2D(Entity entity, Joint2DComponent& joint){
         destroyJoint2D(joint);
     }
 
-    if (joint.bodyA == NULL_ENTITY){
+    if (joint.bodyA == NULL_ENTITY || joint.bodyB == NULL_ENTITY){
+        return false;
+    }
+
+    // a body that's gone can come back, and the joint with it
+    if (!scene->findComponent<Body2DComponent>(joint.bodyA) || !scene->findComponent<Body2DComponent>(joint.bodyB)){
+        logJointWait(joint.loggedWait, "Cannot create joint, error in bodyA or bodyB");
         return false;
     }
 
     switch (joint.type){
         case Joint2DType::DISTANCE:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadDistanceJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.anchorA, joint.anchorB, joint.autoAnchors, joint.rope);
         case Joint2DType::REVOLUTE:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadRevoluteJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.anchorA);
         case Joint2DType::PRISMATIC:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadPrismaticJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.anchorA, joint.axis);
         case Joint2DType::MOUSE:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadMouseJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.target);
         case Joint2DType::WHEEL:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadWheelJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.anchorA, joint.axis);
         case Joint2DType::WELD:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadWeldJoint2D(entity, joint, joint.bodyA, joint.bodyB, joint.anchorA);
         case Joint2DType::MOTOR:
-            if (joint.bodyB == NULL_ENTITY) return false;
             return loadMotorJoint2D(entity, joint, joint.bodyA, joint.bodyB);
         default:
             return false;
@@ -955,10 +1105,23 @@ bool PhysicsSystem::loadJoint2D(Entity entity, Joint2DComponent& joint){
 #endif
 
 #ifdef DORIAX_PHYSICS_3D
+static bool hasJointTargets3D(Scene* scene, const Joint3DComponent& joint){
+    if (!scene->findComponent<Body3DComponent>(joint.bodyA) || !scene->findComponent<Body3DComponent>(joint.bodyB)){
+        return false;
+    }
+    if (joint.type == Joint3DType::GEAR){
+        return scene->findComponent<Joint3DComponent>(joint.hingeA) && scene->findComponent<Joint3DComponent>(joint.hingeB);
+    }
+    if (joint.type == Joint3DType::RACKANDPINON){
+        return scene->findComponent<Joint3DComponent>(joint.hinge) && scene->findComponent<Joint3DComponent>(joint.slider);
+    }
+    return true;
+}
+
 bool PhysicsSystem::loadJoint3D(Entity entity, Joint3DComponent& joint){
     // The step holds the constraint list; the update loop retries any joint without one.
-    if (steppingWorld3D){
-        Log::error("Cannot load a 3D joint while the physics world is stepping, retrying next update");
+    if (steppingWorld3D || insideCallback3D){
+        Log::error("Cannot load a 3D joint during a physics step or callback, retrying next update");
         return false;
     }
 
@@ -970,16 +1133,14 @@ bool PhysicsSystem::loadJoint3D(Entity entity, Joint3DComponent& joint){
         return false;
     }
 
-    Signature signatureA = scene->getSignature(joint.bodyA);
-    Signature signatureB = scene->getSignature(joint.bodyB);
-
-    if (!signatureA.test(scene->getComponentId<Body3DComponent>()) || !signatureB.test(scene->getComponentId<Body3DComponent>())){
-        Log::error("Cannot create joint, error in bodyA or bodyB");
+    // what's gone can come back, and the joint with it
+    if (!hasJointTargets3D(scene, joint)){
+        logJointWait(joint.loggedWait, "Cannot create joint, a body or joint it needs is missing");
         return false;
     }
 
     if (!loadBody3D(joint.bodyA) || !loadBody3D(joint.bodyB)){
-        Log::error("Cannot create 3D joint, bodyA or bodyB has no valid physics shape/body");
+        logJointWait(joint.loggedWait, "Cannot create 3D joint, bodyA or bodyB has no valid physics shape/body");
         return false;
     }
 
@@ -987,8 +1148,12 @@ bool PhysicsSystem::loadJoint3D(Entity entity, Joint3DComponent& joint){
     Body3DComponent& bodyBComp = scene->getComponent<Body3DComponent>(joint.bodyB);
 
     if (bodyAComp.body.IsInvalid() || bodyBComp.body.IsInvalid()){
-        Log::error("Cannot create 3D joint, bodyA or bodyB body id is invalid");
+        logJointWait(joint.loggedWait, "Cannot create 3D joint, bodyA or bodyB body id is invalid");
         return false;
+    }
+
+    if (joint.keptSettings && !joint.needUpdateJoint && loadKeptJoint3D(joint)){
+        return true;
     }
 
     switch (joint.type){
@@ -1060,10 +1225,8 @@ bool PhysicsSystem::loadJoint3D(Entity entity, Joint3DComponent& joint){
             return loadPathJoint3D(joint, joint.bodyA, joint.bodyB, joint.pathPoints, tangents, normals, joint.pathPosition, joint.isLooping);
         }
         case Joint3DType::GEAR:
-            if (joint.hingeA == NULL_ENTITY || joint.hingeB == NULL_ENTITY) return false;
             return loadGearJoint3D(joint, joint.bodyA, joint.bodyB, joint.hingeA, joint.hingeB, joint.numTeethGearA, joint.numTeethGearB);
         case Joint3DType::RACKANDPINON:
-            if (joint.hinge == NULL_ENTITY || joint.slider == NULL_ENTITY) return false;
             return loadRackAndPinionJoint3D(joint, joint.bodyA, joint.bodyB, joint.hinge, joint.slider, joint.numTeethRack, joint.numTeethGear, joint.rackLength);
         case Joint3DType::PULLEY:
             return loadPulleyJoint3D(joint, joint.bodyA, joint.bodyB, joint.anchorA, joint.anchorB, joint.fixedPointA, joint.fixedPointB);
@@ -1104,12 +1267,15 @@ bool PhysicsSystem::syncBody2DShapes(Entity entity, Body2DComponent& body){
         b2ShapeDef shapeDef = b2DefaultShapeDef();
         shapeDef.userData = reinterpret_cast<void*>(i);
         shapeDef.density = shapeData.density;
-        shapeDef.friction = shapeData.friction;
-        shapeDef.restitution = shapeData.restitution;
+        shapeDef.material.friction = shapeData.friction;
+        shapeDef.material.restitution = shapeData.restitution;
+        shapeDef.material.rollingResistance = shapeData.rollingResistance;
+        shapeDef.material.tangentSpeed = shapeData.tangentSpeed / pointsToMeterScale2D;
         shapeDef.isSensor = shapeData.sensor;
+        shapeDef.enableCustomFiltering = true;
         shapeDef.enableHitEvents = shapeData.enableHitEvents;
         shapeDef.enableContactEvents = shapeData.contactEvents;
-        shapeDef.enablePreSolveEvents = shapeData.preSolveEvents;
+        shapeDef.enablePreSolveEvents = true; // the shape flag is checked in the callback
         shapeDef.enableSensorEvents = shapeData.sensorEvents || shapeData.sensor;
         shapeDef.filter.categoryBits = shapeData.categoryBits;
         shapeDef.filter.maskBits = shapeData.maskBits;
@@ -1118,7 +1284,33 @@ bool PhysicsSystem::syncBody2DShapes(Entity entity, Body2DComponent& body){
         shapeData.shape = b2_nullShapeId;
         shapeData.chain = b2_nullChainId;
 
-        if (shapeData.type == Shape2DType::POLYGON){
+        if (shapeData.type == Shape2DType::POLYGON && shapeData.source == Shape2DSource::ENTITY_TILEMAP){
+            TilemapComponent* tilemap = scene->findComponent<TilemapComponent>(entity);
+            if (!tilemap){
+                Log::error("Cannot create polygon shape %zu: its source is a tilemap and the entity has none", i);
+                continue;
+            }
+
+            for (const Rect& rect : getTilemapCollisionRects(*tilemap)){
+                const Vector2 minPt(rect.getX(), rect.getY());
+                const Vector2 maxPt(rect.getX() + rect.getWidth(), rect.getY() + rect.getHeight());
+                b2Vec2 corners[4] = {
+                    toBox2DPoint(scaledPoint(minPt)),
+                    toBox2DPoint(scaledPoint(Vector2(maxPt.x, minPt.y))),
+                    toBox2DPoint(scaledPoint(maxPt)),
+                    toBox2DPoint(scaledPoint(Vector2(minPt.x, maxPt.y)))
+                };
+
+                // a zero scale or a tile smaller than Box2D's slop has no area
+                b2Hull hull = b2ComputeHull(corners, 4);
+                if (!b2ValidateHull(&hull)){
+                    continue;
+                }
+
+                b2Polygon box = b2MakePolygon(&hull, 0.0f);
+                shapeData.tileShapes.push_back(b2CreatePolygonShape(body.body, &shapeDef, &box));
+            }
+        }else if (shapeData.type == Shape2DType::POLYGON){
             std::vector<b2Vec2> b2vertices;
 
             if (shapeData.numVertices >= 3){
@@ -1226,14 +1418,23 @@ bool PhysicsSystem::syncBody2DShapes(Entity entity, Body2DComponent& body){
             }
 
             b2ChainDef chainDef = b2DefaultChainDef();
-            chainDef.points = &b2vertices[0];
-            chainDef.count = (int)shapeData.numVertices;
+            if (shapeData.loop){
+                chainDef.points = &b2vertices[0];
+                chainDef.pointCount = (int)b2vertices.size();
+            }else{
+                // the first and last vertices are ghosts
+                chainDef.points = &b2vertices[1];
+                chainDef.pointCount = (int)b2vertices.size() - 2;
+                chainDef.ghost1 = b2vertices.front();
+                chainDef.ghost2 = b2vertices.back();
+            }
+            chainDef.userData = shapeDef.userData;
             chainDef.isLoop = shapeData.loop;
+            chainDef.materials = &shapeDef.material;
+            chainDef.materialCount = 1;
             chainDef.filter.categoryBits = shapeData.categoryBits;
             chainDef.filter.maskBits = shapeData.maskBits;
             chainDef.filter.groupIndex = shapeData.groupIndex;
-            chainDef.friction = shapeData.friction;
-            chainDef.restitution = shapeData.restitution;
 
             shapeData.chain = b2CreateChain(body.body, &chainDef);
         }
@@ -1415,6 +1616,9 @@ bool PhysicsSystem::createShape3DForIndex(Entity entity, Body3DComponent& body, 
         }
 
         JPH::MeshShapeSettings shape_settings(jvertices, jindices);
+        shape_settings.mBuildQuality = (shapeData.buildQuality == Shape3DBuildQuality::FAVOR_BUILD_SPEED)
+            ? JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed
+            : JPH::MeshShapeSettings::EBuildQuality::FavorRuntimePerformance;
         JPH::ShapeSettings::ShapeResult shape_result = shape_settings.Create();
         if (!shape_result.IsValid()) return false;
         shapeData.shape = shape_result.Get();
@@ -1484,6 +1688,7 @@ bool PhysicsSystem::createShape3DForIndex(Entity entity, Body3DComponent& body, 
         }
 
         JPH::HeightFieldShapeSettings shape_settings(samples, terrainOffset, terrainScale, samplesSize);
+        shape_settings.mBitsPerSample = std::clamp<unsigned int>(shapeData.bitsPerSample, 1, JPH::HeightFieldShapeConstants::cMaxBitsPerSample);
         JPH::ShapeSettings::ShapeResult shape_result = shape_settings.Create();
         delete[] samples;
 
@@ -1699,6 +1904,23 @@ void PhysicsSystem::removeBody3D(Entity entity){
         scene->removeComponent<Body3DComponent>(entity);
     }
 }
+
+void PhysicsSystem::createCharacter3D(Entity entity){
+    Signature signature = scene->getSignature(entity);
+
+    if (!signature.test(scene->getComponentId<Character3DComponent>())){
+        scene->addComponent<Character3DComponent>(entity);
+    }
+}
+
+void PhysicsSystem::removeCharacter3D(Entity entity){
+    Signature signature = scene->getSignature(entity);
+
+    if (signature.test(scene->getComponentId<Character3DComponent>())){
+        destroyCharacter3D(scene->getComponent<Character3DComponent>(entity));
+        scene->removeComponent<Character3DComponent>(entity);
+    }
+}
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
@@ -1725,6 +1947,12 @@ b2BodyId PhysicsSystem::getBody(Entity entity){
 }
 
 bool PhysicsSystem::loadBody2D(Entity entity){
+    // The step locks the world; the update loop retries any body without a handle.
+    if (steppingWorld2D){
+        Log::error("Cannot load a 2D body while the physics world is stepping, retrying next update");
+        return false;
+    }
+
     ensureWorld2D();
     if (!b2World_IsValid(world2D)){
         return false;
@@ -1772,16 +2000,29 @@ bool PhysicsSystem::loadBody2D(Entity entity){
     return true;
 }
 
+void PhysicsSystem::loadAndPlaceBody2D(Entity entity){
+    Body2DComponent& body = scene->getComponent<Body2DComponent>(entity);
+
+    if (loadBody2D(entity) && b2Body_IsValid(body.body)){
+        updateBody2DPosition(scene->getSignature(entity), entity, body);
+    }
+}
+
 void PhysicsSystem::destroyBody2D(Body2DComponent& body){
     // When a world leaves scope or is deleted by calling delete on a pointer
     // all the memory reserved for bodies, fixtures, and joints is freed
     if (b2Body_IsValid(body.body)){
-        for (int i = 0; i < body.numShapes; i++){
-            destroyShape2D(body, i);
+        // The step locks the world, so park the body for the flush. Its shapes go with it.
+        if (steppingWorld2D){
+            pendingBodyDestroy2D.push_back(body.body);
+        }else{
+            for (int i = 0; i < body.numShapes; i++){
+                destroyShape2D(body, i);
+            }
+
+            b2DestroyBody(body.body);
         }
         body.numShapes = 0;
-
-        b2DestroyBody(body.body);
 
         body.body = b2_nullBodyId;
     }
@@ -1790,9 +2031,9 @@ void PhysicsSystem::destroyBody2D(Body2DComponent& body){
 
 #ifdef DORIAX_PHYSICS_3D
 bool PhysicsSystem::loadBody3D(Entity entity){
-    // The step holds the broad phase; the update loop retries any body without a handle.
-    if (steppingWorld3D){
-        Log::error("Cannot load a 3D body while the physics world is stepping, retrying next update");
+    // The step and callbacks hold Jolt locks; the update loop retries it.
+    if (steppingWorld3D || insideCallback3D){
+        Log::error("Cannot load a 3D body during a physics step or callback, retrying next update");
         return false;
     }
 
@@ -1811,14 +2052,43 @@ bool PhysicsSystem::loadBody3D(Entity entity){
     return true;
 }
 
+void PhysicsSystem::loadAndPlaceBody3D(Entity entity){
+    Body3DComponent& body = scene->getComponent<Body3DComponent>(entity);
+
+    if (loadBody3D(entity) && !body.body.IsInvalid()){
+        updateBody3DPosition(scene->getSignature(entity), entity, body);
+    }
+}
+
+static Vector3 getShapeCenterOfMass3D(const JPH::Body* body){
+    JPH::Vec3 center = body->GetShape()->GetCenterOfMass();
+
+    return Vector3(center.GetX(), center.GetY(), center.GetZ());
+}
+
 void PhysicsSystem::destroyBody3D(Body3DComponent& body){
     if (body.body.IsInvalid()){
         return;
     }
 
+    // A constraint keeps raw pointers to its bodies. The update loop rebuilds these joints.
+    auto joints = scene->getComponentArray<Joint3DComponent>();
+    for (size_t i = 0; i < joints->size(); i++){
+        Joint3DComponent& joint = joints->getComponentFromIndex(i);
+        if (joint.joint && (joint.joint->GetBody1()->GetID() == body.body || joint.joint->GetBody2()->GetID() == body.body)){
+            // a paused scene rebuilds from the definition, its bodies may have been moved by hand
+            if (!paused && joint.type != Joint3DType::PATH && joint.type != Joint3DType::GEAR && joint.type != Joint3DType::RACKANDPINON){
+                joint.keptSettings = (JPH::TwoBodyConstraintSettings*)joint.joint->GetConstraintSettings().GetPtr();
+                joint.keptCenterOfMassA = getShapeCenterOfMass3D(joint.joint->GetBody1());
+                joint.keptCenterOfMassB = getShapeCenterOfMass3D(joint.joint->GetBody2());
+            }
+            destroyJoint3D(joint);
+        }
+    }
+
     // Refusing would strand the body with user data pointing at an entity the caller is
     // about to drop, so park it for the flush. Shapes are refcounts, released either way.
-    if (steppingWorld3D){
+    if (steppingWorld3D || insideCallback3D){
         pendingBodyDestroy3D.push_back(body.body);
     }else{
         JPH::BodyInterface &body_interface = getBodyInterface3D();
@@ -1832,13 +2102,324 @@ void PhysicsSystem::destroyBody3D(Body3DComponent& body){
 
     body.body = JPH::BodyID();
 }
+
+// capsule on the entity origin, scaled like body shapes
+JPH::ShapeRefC PhysicsSystem::createCharacterShape3D(Entity entity, float height, float radius, float size){
+    const Vector3 entityScale = absScale(entityWorldScale(scene, entity));
+    height *= entityScale.y;
+    radius *= maxScaleXZ(entityScale);
+
+    // a sphere when too short for a capsule
+    const float halfHeight = 0.5f * height - radius;
+    JPH::ShapeSettings::ShapeResult result;
+    if (halfHeight > 0.0f){
+        result = JPH::CapsuleShapeSettings(size * halfHeight, size * radius).Create();
+    }else{
+        result = JPH::SphereShapeSettings(size * radius).Create();
+    }
+    if (!result.IsValid()){
+        return NULL;
+    }
+
+    const float centerY = std::max(0.5f * height, radius);
+    result = JPH::RotatedTranslatedShapeSettings(JPH::Vec3(0.0f, centerY, 0.0f), JPH::Quat::sIdentity(), result.Get()).Create();
+    if (!result.IsValid()){
+        return NULL;
+    }
+
+    return result.Get();
+}
+
+void PhysicsSystem::refreshCharacter3DContacts(JPH::CharacterVirtual* character){
+    const JPH::ObjectLayer layer = JPH::ObjectLayerPairFilterMask::sGetObjectLayer(1);
+    character->RefreshContacts(world3D.GetDefaultBroadPhaseLayerFilter(layer), world3D.GetDefaultLayerFilter(layer),
+        CharacterBodyFilter3D(scene), JPH::ShapeFilter(), *temp_allocator);
+}
+
+bool PhysicsSystem::needsCharacterLoad3D(Entity entity, const Character3DComponent& character){
+    if (character.needReloadCharacter || character.character){
+        return character.needReloadCharacter;
+    }
+    resolveWorldPose(scene, entity);
+    return entityWorldScale(scene, entity) != character.loadedScale;
+}
+
+bool PhysicsSystem::loadCharacter3D(Entity entity){
+    // the inner body needs the locks the step holds
+    if (steppingWorld3D || insideCallback3D){
+        Log::error("Cannot load a 3D character while the physics world is stepping, retrying next update");
+        return false;
+    }
+
+    resolveWorldPose(scene, entity);
+
+    Character3DComponent& character = scene->getComponent<Character3DComponent>(entity);
+    destroyCharacter3D(character);
+
+    if (scene->findComponent<Body3DComponent>(entity)){
+        Log::warn("3D Character entity %u also has a 3D Body, both move it", entity);
+    }
+
+    // one that fails is tried again when a setting or its scale changes
+    const Vector3 entityScale = entityWorldScale(scene, entity);
+    character.needReloadCharacter = false;
+    character.loadedScale = entityScale;
+
+    JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
+    settings->mShape = createCharacterShape3D(entity, character.height, character.radius, 1.0f);
+    if (!settings->mShape){
+        Log::error("Cannot create the capsule of 3D Character entity: %u", entity);
+        return false;
+    }
+    settings->mMaxSlopeAngle = Angle::defaultToRad(character.maxSlopeAngle);
+    settings->mMass = character.mass;
+    settings->mMaxStrength = character.maxStrength;
+    settings->mCharacterPadding = character.padding;
+    settings->mSupportingVolume = getCharacter3DSupportingVolume(character, character.radius, entityScale, character.padding);
+    if (character.innerBody){
+        settings->mInnerBodyShape = createCharacterShape3D(entity, character.height, character.radius, 0.9f);
+        settings->mInnerBodyLayer = JPH::ObjectLayerPairFilterMask::sGetObjectLayer(1);
+    }
+
+    Transform* transform = scene->findComponent<Transform>(entity);
+    const Vector3 position = transform ? transform->worldPosition : Vector3::ZERO;
+
+    character.character = new JPH::CharacterVirtual(settings, JPH::RVec3(position.x, position.y, position.z), JPH::Quat::sIdentity(), entity, &world3D);
+    character.character->SetListener(characterListener3D);
+    character.character->SetCharacterVsCharacterCollision(&characterCollision3D);
+    characterCollision3D.Add(character.character);
+    character.previousPosition = position;
+    character.syncedPosition = position;
+
+    // last, as its shouldCollide3D scripts can add or remove characters
+    refreshCharacter3DContacts(character.character);
+
+    return true;
+}
+
+void PhysicsSystem::destroyCharacter3D(Character3DComponent& character){
+    if (!character.character){
+        return;
+    }
+
+    JPH::CharacterVirtual* jcharacter = character.character;
+    character.character = NULL;
+
+    characterListener3D->forget(jcharacter);
+    characterCollision3D.Remove(jcharacter);
+    // its inner body needs the locks the step holds
+    if (steppingWorld3D || insideCallback3D){
+        pendingCharacterDestroy3D.push_back(jcharacter);
+    }else{
+        delete jcharacter;
+    }
+}
+
+void PhysicsSystem::setCharacter3DPosition(Entity entity, Character3DComponent& character, Vector3 position){
+    // the next step takes it from the transform
+    if (steppingWorld3D || insideCallback3D || !character.character){
+        if (Transform* transform = scene->findComponent<Transform>(entity)){
+            setTransformWorldPosition(scene, *transform, position);
+        }
+        return;
+    }
+
+    // jumps, not interpolated
+    character.previousPosition = position;
+    character.character->SetPosition(JPH::RVec3(position.x, position.y, position.z));
+    refreshCharacter3DContacts(character.character);
+
+    // its shouldCollide3D scripts can add or remove characters
+    if (Character3DComponent* current = scene->findComponent<Character3DComponent>(entity)){
+        updateTransformFromCharacter3D(entity, *current, 1.0f);
+    }
+}
+
+bool PhysicsSystem::setCharacter3DShape(Entity entity, Character3DComponent& character, float height, float radius, bool checkFit){
+    if (steppingWorld3D || insideCallback3D){
+        Log::error("Cannot change a 3D character shape while the physics world is stepping");
+        return false;
+    }
+    if (!character.character){
+        character.height = height;
+        character.radius = radius;
+        character.needReloadCharacter = true;
+        return true;
+    }
+
+    JPH::ShapeRefC shape = createCharacterShape3D(entity, height, radius, 1.0f);
+    if (!shape){
+        Log::error("Cannot create the capsule of 3D Character entity: %u", entity);
+        return false;
+    }
+
+    JPH::CharacterVirtual* jcharacter = character.character;
+    const float maxPenetration = checkFit ? 1.5f * world3D.GetPhysicsSettings().mPenetrationSlop : std::numeric_limits<float>::max();
+    const JPH::ObjectLayer layer = JPH::ObjectLayerPairFilterMask::sGetObjectLayer(1);
+    // SetShape finds the ground with the new capsule
+    const JPH::Plane previousSupport = jcharacter->GetSupportingVolume();
+    jcharacter->SetSupportingVolume(getCharacter3DSupportingVolume(character, radius, entityWorldScale(scene, entity), jcharacter->GetCharacterPadding()));
+    if (!jcharacter->SetShape(shape, maxPenetration,
+            world3D.GetDefaultBroadPhaseLayerFilter(layer), world3D.GetDefaultLayerFilter(layer),
+            CharacterBodyFilter3D(scene), JPH::ShapeFilter(), *temp_allocator)){
+        jcharacter->SetSupportingVolume(previousSupport);
+        return false;
+    }
+    if (!jcharacter->GetInnerBodyID().IsInvalid()){
+        jcharacter->SetInnerBodyShape(createCharacterShape3D(entity, height, radius, 0.9f));
+    }
+
+    // its shouldCollide3D scripts can add or remove characters
+    if (Character3DComponent* current = scene->findComponent<Character3DComponent>(entity)){
+        current->height = height;
+        current->radius = radius;
+        current->loadedScale = entityWorldScale(scene, entity);
+    }
+
+    return true;
+}
+
+// the capsule sits padding above the feet, and contacts on its sides never hold it up
+JPH::Plane PhysicsSystem::getCharacter3DSupportingVolume(const Character3DComponent& character, float radius, const Vector3& scale, float padding){
+    radius *= maxScaleXZ(absScale(scale));
+    const float angle = std::clamp(Angle::defaultToRad(std::max(character.supportAngle, character.maxSlopeAngle)), 0.0f, Angle::degToRad(90.0f));
+    const float tolerance = 1.0e-3f; // Jolt's collision tolerance
+    const float height = std::min((radius + padding) * (1.0f - std::cos(angle)) + tolerance, radius + padding - tolerance);
+
+    return JPH::Plane(JPH::Vec3::sAxisY(), -height);
+}
+
+void PhysicsSystem::updateCharacter3DSupport(Character3DComponent& character){
+    if (!character.character){
+        return;
+    }
+
+    character.character->SetMaxSlopeAngle(Angle::defaultToRad(character.maxSlopeAngle));
+    character.character->SetSupportingVolume(getCharacter3DSupportingVolume(character, character.radius, character.loadedScale, character.character->GetCharacterPadding()));
+}
+
+void PhysicsSystem::updateCharacter3D(Entity entity, float stepTime){
+    Character3DComponent* character = &scene->getComponent<Character3DComponent>(entity);
+    JPH::CharacterVirtual* jcharacter = character->character;
+
+    resolveWorldPose(scene, entity);
+    Transform* transform = scene->findComponent<Transform>(entity);
+    const Vector3 placed = transform ? transform->worldPosition : Vector3::ZERO;
+    const bool moved = transform && placed != character->syncedPosition;
+
+    // a scale animation keeps its motion
+    const Vector3 scale = entityWorldScale(scene, entity);
+    if (scale != character->loadedScale){
+        // a scale no capsule fits is reported once
+        character->loadedScale = scale;
+        setCharacter3DShape(entity, *character, character->height, character->radius, false);
+    }
+
+    // moved by a script or an animation, it jumps there
+    if (moved){
+        jcharacter->SetPosition(JPH::RVec3(placed.x, placed.y, placed.z));
+        refreshCharacter3DContacts(jcharacter);
+    }
+
+    // a refresh runs shouldCollide3D scripts
+    character = scene->findComponent<Character3DComponent>(entity);
+    if (!character || character->character != jcharacter){
+        return;
+    }
+
+    const JPH::RVec3 oldPosition = jcharacter->GetPosition();
+    character->previousPosition = Vector3(oldPosition.GetX(), oldPosition.GetY(), oldPosition.GetZ());
+
+    if (character->kinematic){
+        character->syncedPosition = character->previousPosition;
+        return;
+    }
+
+    jcharacter->UpdateGroundVelocity();
+
+    const JPH::Vec3 up = jcharacter->GetUp();
+    const JPH::Vec3 gravity = world3D.GetGravity() * character->gravityFactor;
+    const JPH::Vec3 velocity = jcharacter->GetLinearVelocity();
+    const JPH::Vec3 verticalVelocity = velocity.Dot(up) * up;
+    const JPH::Vec3 groundVelocity = jcharacter->GetGroundVelocity();
+    JPH::Vec3 moveVelocity(character->moveVelocity.x, character->moveVelocity.y, character->moveVelocity.z);
+    moveVelocity -= moveVelocity.Dot(up) * up;
+
+    // standing, it moves with the ground until leaving it
+    const bool onGround = jcharacter->GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround;
+    JPH::Vec3 newVelocity = verticalVelocity;
+    // standing still on ground that holds it, gravity straight down would only push it along a tilted contact, off an edge
+    const bool downwardGravity = gravity.Dot(up) <= 0.0f && (gravity - gravity.Dot(up) * up).IsNearZero();
+    bool resting = false;
+    if (onGround && (verticalVelocity - groundVelocity).Dot(up) < 0.1f){
+        newVelocity = groundVelocity;
+        resting = isCharacterStanding3D(*character) && groundVelocity.IsNearZero() && downwardGravity;
+    }
+    if (character->needJump){
+        newVelocity = (onGround ? groundVelocity : JPH::Vec3::sZero()) + character->jumpSpeed * up;
+        character->needJump = false;
+        resting = false;
+    }
+    if (!resting){
+        newVelocity += gravity * stepTime;
+    }
+
+    if (onGround){
+        // under 1 cm/s it stays where it rests
+        if (!resting){
+            newVelocity += moveVelocity;
+        }
+    }else{
+        // steers from the momentum it has
+        const JPH::Vec3 horizontalVelocity = velocity - verticalVelocity;
+        newVelocity += horizontalVelocity + (moveVelocity - horizontalVelocity) * character->airControl;
+    }
+    jcharacter->SetLinearVelocity(newVelocity);
+
+    JPH::CharacterVirtual::ExtendedUpdateSettings settings;
+    settings.mStickToFloorStepDown = -character->stepDown * up;
+    settings.mWalkStairsStepUp = character->stepUp * up;
+
+    // Jolt tracks contacts only for a listener, so it is set while something needs one
+    const bool heard = !shouldCollide3D.empty() || !onContactAdded3D.empty() || !onContactPersisted3D.empty() || !onContactRemoved3D.empty();
+    jcharacter->SetListener(heard || isCharacterStanding3D(*character) ? characterListener3D : nullptr);
+
+    const JPH::ObjectLayer layer = JPH::ObjectLayerPairFilterMask::sGetObjectLayer(1);
+    jcharacter->ExtendedUpdate(stepTime, gravity, settings, world3D.GetDefaultBroadPhaseLayerFilter(layer), world3D.GetDefaultLayerFilter(layer),
+        CharacterBodyFilter3D(scene), JPH::ShapeFilter(), *temp_allocator);
+
+    // a ceiling stops the rise
+    const float rise = jcharacter->GetLinearVelocity().Dot(up);
+    const float risen = JPH::Vec3(jcharacter->GetPosition() - oldPosition).Dot(up) / stepTime;
+    if (rise > 0.0f && risen < rise){
+        jcharacter->SetLinearVelocity(jcharacter->GetLinearVelocity() - (rise - std::max(risen, 0.0f)) * up);
+    }
+
+    // a body it woke can run a script that adds, removes or moves characters;
+    // one moved there jumps at the next step
+    character = scene->findComponent<Character3DComponent>(entity);
+    transform = scene->findComponent<Transform>(entity);
+    if (character && character->character == jcharacter && (!transform || transform->worldPosition == placed)){
+        updateTransformFromCharacter3D(entity, *character, 1.0f);
+    }
+
+    // last, as their scripts can remove the character
+    characterListener3D->dispatchContacts();
+}
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
 int PhysicsSystem::loadShape2D(Body2DComponent& body, void* shape, Shape2DType type){
+    if (steppingWorld2D){
+        Log::error("Cannot create a 2D shape while the physics world is stepping");
+        return -1;
+    }
+
     if (!b2Shape_IsValid(body.shapes[body.numShapes].shape)){
         b2ShapeDef shapeDef = b2DefaultShapeDef();
         shapeDef.userData = reinterpret_cast<void*>(body.numShapes);
+        shapeDef.enableCustomFiltering = true;
+        shapeDef.enablePreSolveEvents = true;
 
         if (!b2Body_IsValid(body.body)){
             Log::error("Cannot create 2D body shape without loaded body");
@@ -1869,6 +2450,11 @@ int PhysicsSystem::loadShape2D(Body2DComponent& body, void* shape, Shape2DType t
 }
 
 void PhysicsSystem::destroyShape2D(Body2DComponent& body, size_t index){
+    if (steppingWorld2D){
+        Log::error("Cannot destroy a 2D shape while the physics world is stepping");
+        return;
+    }
+
     if (b2Shape_IsValid(body.shapes[index].shape)){
         b2DestroyShape(body.shapes[index].shape, true);
 
@@ -1879,6 +2465,12 @@ void PhysicsSystem::destroyShape2D(Body2DComponent& body, size_t index){
 
         body.shapes[index].chain = b2_nullChainId;
     }
+    for (b2ShapeId tileShape : body.shapes[index].tileShapes){
+        if (b2Shape_IsValid(tileShape)){
+            b2DestroyShape(tileShape, true);
+        }
+    }
+    body.shapes[index].tileShapes.clear();
 }
 #endif
 
@@ -1910,11 +2502,29 @@ void PhysicsSystem::destroyShape3D(Body3DComponent& body, size_t index){
 #endif
 
 #ifdef DORIAX_PHYSICS_2D
+// A joint that stops here keeps needUpdateJoint, so the update loop retries it
+bool PhysicsSystem::prepareJoint2D(Joint2DComponent& joint, Entity bodyA, Entity bodyB){
+    if (!loadBody2D(bodyA) || !loadBody2D(bodyB)){
+        Log::error("Cannot create 2D joint, bodyA or bodyB could not be loaded");
+        return false;
+    }
+
+    joint.loggedWait = false;
+
+    destroyJoint2D(joint);
+
+    return true;
+}
+
 bool PhysicsSystem::loadDistanceJoint2D(Entity entity, Joint2DComponent& joint, Entity bodyA, Entity bodyB, Vector2 anchorA, Vector2 anchorB, bool autoAnchors, bool rope){
     Signature signatureA = scene->getSignature(bodyA);
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
+
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
@@ -1936,11 +2546,12 @@ bool PhysicsSystem::loadDistanceJoint2D(Entity entity, Joint2DComponent& joint, 
         }
 
         b2DistanceJointDef jointDef = b2DefaultDistanceJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.localAnchorA = b2Body_GetLocalPoint(myBodyA.body, worldPivotA);
-        jointDef.localAnchorB = b2Body_GetLocalPoint(myBodyB.body, worldPivotB);
-        jointDef.length = b2Distance(worldPivotA, worldPivotB);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.base.localFrameA.p = b2Body_GetLocalPoint(myBodyA.body, worldPivotA);
+        jointDef.base.localFrameB.p = b2Body_GetLocalPoint(myBodyB.body, worldPivotB);
+        // Box2D asserts on zero and takes this as its smallest length anyway
+        jointDef.length = std::max(b2Distance(worldPivotA, worldPivotB), 0.005f);
         if (rope){
             // a zero-hertz spring frees the length, the limit caps it
             jointDef.enableSpring = true;
@@ -1948,7 +2559,7 @@ bool PhysicsSystem::loadDistanceJoint2D(Entity entity, Joint2DComponent& joint, 
             jointDef.minLength = 0;
             jointDef.maxLength = jointDef.length;
         }
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreateDistanceJoint(world2D, &jointDef);
         joint.type = Joint2DType::DISTANCE;
@@ -1967,6 +2578,10 @@ bool PhysicsSystem::loadRevoluteJoint2D(Entity entity, Joint2DComponent& joint, 
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
 
@@ -1974,13 +2589,14 @@ bool PhysicsSystem::loadRevoluteJoint2D(Entity entity, Joint2DComponent& joint, 
         updateBody2DPosition(signatureB, bodyB, myBodyB);
 
         b2Vec2 worldPivot = {anchor.x / pointsToMeterScale2D, anchor.y / pointsToMeterScale2D};
+        b2Transform worldFrame = {worldPivot, b2Rot_identity};
 
         b2RevoluteJointDef jointDef = b2DefaultRevoluteJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.localAnchorA = b2Body_GetLocalPoint(myBodyA.body, worldPivot);
-        jointDef.localAnchorB = b2Body_GetLocalPoint(myBodyB.body, worldPivot);
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.base.localFrameA = b2InvMulTransforms(b2Body_GetTransform(myBodyA.body), worldFrame);
+        jointDef.base.localFrameB = b2InvMulTransforms(b2Body_GetTransform(myBodyB.body), worldFrame);
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreateRevoluteJoint(world2D, &jointDef);
         joint.type = Joint2DType::REVOLUTE;
@@ -1999,6 +2615,10 @@ bool PhysicsSystem::loadPrismaticJoint2D(Entity entity, Joint2DComponent& joint,
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
 
@@ -2011,15 +2631,15 @@ bool PhysicsSystem::loadPrismaticJoint2D(Entity entity, Joint2DComponent& joint,
             Log::warn("Prismatic 2D joint axis is zero. Using default axis (1, 0).");
             axis = Vector2(1.0f, 0.0f);
         }
-        b2Vec2 worldAxis = {axis.x, axis.y};
+        // the axis is the frame x-axis
+        b2Transform worldFrame = {worldPivot, b2MakeRot(b2Atan2(axis.y, axis.x))};
 
         b2PrismaticJointDef jointDef = b2DefaultPrismaticJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.localAnchorA = b2Body_GetLocalPoint(myBodyA.body, worldPivot);
-        jointDef.localAnchorB = b2Body_GetLocalPoint(myBodyB.body, worldPivot);
-        jointDef.localAxisA = b2Body_GetLocalVector(myBodyA.body, worldAxis);
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.base.localFrameA = b2InvMulTransforms(b2Body_GetTransform(myBodyA.body), worldFrame);
+        jointDef.base.localFrameB = b2InvMulTransforms(b2Body_GetTransform(myBodyB.body), worldFrame);
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreatePrismaticJoint(world2D, &jointDef);
         joint.type = Joint2DType::PRISMATIC;
@@ -2038,8 +2658,7 @@ bool PhysicsSystem::loadMouseJoint2D(Entity entity, Joint2DComponent& joint, Ent
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
-        if (!loadBody2D(bodyA) || !loadBody2D(bodyB)){
-            Log::error("Cannot create mouse 2D joint, bodyA or bodyB could not be loaded");
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
             return false;
         }
 
@@ -2066,14 +2685,30 @@ bool PhysicsSystem::loadMouseJoint2D(Entity entity, Joint2DComponent& joint, Ent
 
         b2Vec2 worldTarget = {target.x / pointsToMeterScale2D, target.y / pointsToMeterScale2D};
 
-        b2MouseJointDef jointDef = b2DefaultMouseJointDef();
-        jointDef.bodyIdA = myBodyB.body;
-        jointDef.bodyIdB = myBodyA.body;
-        jointDef.target = worldTarget;
-        jointDef.maxForce = std::max(10.0f, 1000.0f * b2Body_GetMass(myBodyA.body));
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        // a static body keeps the target in the world and takes no force
+        b2BodyDef targetDef = b2DefaultBodyDef();
+        targetDef.position = worldTarget;
+        targetDef.isEnabled = b2Body_IsEnabled(myBodyB.body);
+        joint.targetBody = b2CreateBody(world2D, &targetDef);
 
-        joint.joint = b2CreateMouseJoint(world2D, &jointDef);
+        // a motor spring pulls bodyA to the target
+        b2MotorJointDef jointDef = b2DefaultMotorJointDef();
+        jointDef.base.bodyIdA = joint.targetBody;
+        jointDef.base.bodyIdB = myBodyA.body;
+        jointDef.base.localFrameB.p = b2Body_GetLocalPoint(myBodyA.body, worldTarget);
+        jointDef.linearHertz = 4.0f;
+        jointDef.linearDampingRatio = 1.0f;
+        jointDef.maxSpringForce = std::max(10.0f, 1000.0f * b2Body_GetMass(myBodyA.body));
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
+
+        // angular friction, as Box2D's own mouse drag does
+        b2MassData massData = b2Body_GetMassData(myBodyA.body);
+        if (massData.mass > 0.0f){
+            float weight = massData.mass * b2Length(b2World_GetGravity(world2D));
+            jointDef.maxVelocityTorque = 0.25f * std::sqrt(massData.rotationalInertia / massData.mass) * weight;
+        }
+
+        joint.joint = b2CreateMotorJoint(world2D, &jointDef);
         if (!b2Joint_IsValid(joint.joint)){
             Log::error("Cannot create mouse 2D joint");
             return false;
@@ -2094,6 +2729,10 @@ bool PhysicsSystem::loadWheelJoint2D(Entity entity, Joint2DComponent& joint, Ent
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
 
@@ -2106,15 +2745,15 @@ bool PhysicsSystem::loadWheelJoint2D(Entity entity, Joint2DComponent& joint, Ent
             Log::warn("Wheel 2D joint axis is zero. Using default axis (1, 0).");
             axis = Vector2(1.0f, 0.0f);
         }
-        b2Vec2 worldAxis = {axis.x, axis.y};
+        // the axis is the frame x-axis
+        b2Transform worldFrame = {worldPivot, b2MakeRot(b2Atan2(axis.y, axis.x))};
 
         b2WheelJointDef jointDef = b2DefaultWheelJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.localAnchorA = b2Body_GetLocalPoint(myBodyA.body, worldPivot);
-        jointDef.localAnchorB = b2Body_GetLocalPoint(myBodyB.body, worldPivot);
-        jointDef.localAxisA = b2Body_GetLocalVector(myBodyA.body, worldAxis);
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.base.localFrameA = b2InvMulTransforms(b2Body_GetTransform(myBodyA.body), worldFrame);
+        jointDef.base.localFrameB = b2InvMulTransforms(b2Body_GetTransform(myBodyB.body), worldFrame);
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreateWheelJoint(world2D, &jointDef);
         joint.type = Joint2DType::WHEEL;
@@ -2133,6 +2772,10 @@ bool PhysicsSystem::loadWeldJoint2D(Entity entity, Joint2DComponent& joint, Enti
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
 
@@ -2140,13 +2783,14 @@ bool PhysicsSystem::loadWeldJoint2D(Entity entity, Joint2DComponent& joint, Enti
         updateBody2DPosition(signatureB, bodyB, myBodyB);
 
         b2Vec2 worldPivot = {anchor.x / pointsToMeterScale2D, anchor.y / pointsToMeterScale2D};
+        b2Transform worldFrame = {worldPivot, b2Rot_identity};
 
         b2WeldJointDef jointDef = b2DefaultWeldJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.localAnchorA = b2Body_GetLocalPoint(myBodyA.body, worldPivot);
-        jointDef.localAnchorB = b2Body_GetLocalPoint(myBodyB.body, worldPivot);
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.base.localFrameA = b2InvMulTransforms(b2Body_GetTransform(myBodyA.body), worldFrame);
+        jointDef.base.localFrameB = b2InvMulTransforms(b2Body_GetTransform(myBodyB.body), worldFrame);
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreateWeldJoint(world2D, &jointDef);
         joint.type = Joint2DType::WELD;
@@ -2165,16 +2809,27 @@ bool PhysicsSystem::loadMotorJoint2D(Entity entity, Joint2DComponent& joint, Ent
 
     if (signatureA.test(scene->getComponentId<Body2DComponent>()) && signatureB.test(scene->getComponentId<Body2DComponent>())){
 
+        if (!prepareJoint2D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body2DComponent myBodyA = scene->getComponent<Body2DComponent>(bodyA);
         Body2DComponent myBodyB = scene->getComponent<Body2DComponent>(bodyB);
 
         updateBody2DPosition(signatureA, bodyA, myBodyA);
         updateBody2DPosition(signatureB, bodyB, myBodyB);
 
+        // Box2D defaults are now zero, these keep the old pull
         b2MotorJointDef jointDef = b2DefaultMotorJointDef();
-        jointDef.bodyIdA = myBodyA.body;
-        jointDef.bodyIdB = myBodyB.body;
-        jointDef.userData = reinterpret_cast<void*>((uint64_t)entity);
+        jointDef.base.bodyIdA = myBodyA.body;
+        jointDef.base.bodyIdB = myBodyB.body;
+        jointDef.linearHertz = 4.0f;
+        jointDef.linearDampingRatio = 0.7f;
+        jointDef.angularHertz = 4.0f;
+        jointDef.angularDampingRatio = 0.7f;
+        jointDef.maxSpringForce = 1.0f;
+        jointDef.maxSpringTorque = 1.0f;
+        jointDef.base.userData = reinterpret_cast<void*>((uint64_t)entity);
 
         joint.joint = b2CreateMotorJoint(world2D, &jointDef);
         joint.type = Joint2DType::MOTOR;
@@ -2189,18 +2844,75 @@ bool PhysicsSystem::loadMotorJoint2D(Entity entity, Joint2DComponent& joint, Ent
 
 void PhysicsSystem::destroyJoint2D(Joint2DComponent& joint){
     if (b2Joint_IsValid(joint.joint)){
-        b2DestroyJoint(joint.joint);
+        if (steppingWorld2D){
+            pendingJointDestroy2D.push_back(joint.joint);
+        }else{
+            b2DestroyJoint(joint.joint);
+        }
         joint.joint = b2_nullJointId;
+    }
+    if (b2Body_IsValid(joint.targetBody)){
+        if (steppingWorld2D){
+            pendingBodyDestroy2D.push_back(joint.targetBody);
+        }else{
+            b2DestroyBody(joint.targetBody);
+        }
+        joint.targetBody = b2_nullBodyId;
     }
 }
 #endif
 
 #ifdef DORIAX_PHYSICS_3D
+// A joint that stops here keeps needUpdateJoint, so the update loop retries it
+bool PhysicsSystem::prepareJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB){
+    if (!loadBody3D(bodyA) || !loadBody3D(bodyB)){
+        Log::error("Cannot create 3D joint, bodyA or bodyB could not be loaded");
+        return false;
+    }
+
+    joint.loggedWait = false;
+    joint.keptSettings = nullptr;
+
+    destroyJoint3D(joint);
+
+    return true;
+}
+
+// Rebuilds a joint from the frames it had, unless a body's center of mass moved
+bool PhysicsSystem::loadKeptJoint3D(Joint3DComponent& joint){
+    Body3DComponent& bodyA = scene->getComponent<Body3DComponent>(joint.bodyA);
+    Body3DComponent& bodyB = scene->getComponent<Body3DComponent>(joint.bodyB);
+
+    const JPH::BodyLockInterface& bodyLockInterface = getBodyLockInterface3D();
+    JPH::BodyID bodies[2] = {bodyA.body, bodyB.body};
+    JPH::BodyLockMultiWrite lock(bodyLockInterface, bodies, 2);
+
+    JPH::Body* lockBodyA = lock.GetBody(0);
+    JPH::Body* lockBodyB = lock.GetBody(1);
+    if (!lockBodyA || !lockBodyB ||
+            getShapeCenterOfMass3D(lockBodyA) != joint.keptCenterOfMassA ||
+            getShapeCenterOfMass3D(lockBodyB) != joint.keptCenterOfMassB){
+        return false;
+    }
+
+    joint.joint = joint.keptSettings->Create(*lockBodyA, *lockBodyB);
+    joint.keptSettings = nullptr;
+
+    world3D.AddConstraint(joint.joint);
+    joint.needUpdateMotor = true; // fixedUpdate applies it
+
+    return true;
+}
+
 bool PhysicsSystem::loadFixedJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB){
     Signature signatureA = scene->getSignature(bodyA);
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2240,6 +2952,10 @@ bool PhysicsSystem::loadDistanceJoint3D(Joint3DComponent& joint, Entity bodyA, E
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2293,6 +3009,10 @@ bool PhysicsSystem::loadPointJoint3D(Joint3DComponent& joint, Entity bodyA, Enti
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
 
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
 
@@ -2331,6 +3051,10 @@ bool PhysicsSystem::loadHingeJoint3D(Joint3DComponent& joint, Entity bodyA, Enti
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2389,6 +3113,7 @@ bool PhysicsSystem::loadHingeJoint3D(Joint3DComponent& joint, Entity bodyA, Enti
 
         world3D.AddConstraint(joint.joint);
         joint.type = Joint3DType::HINGE;
+        joint.needUpdateMotor = true; // fixedUpdate applies it
 
     }else{
         Log::error("Cannot create joint, error in bodyA or bodyB");
@@ -2403,6 +3128,10 @@ bool PhysicsSystem::loadConeJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2453,6 +3182,10 @@ bool PhysicsSystem::loadPrismaticJoint3D(Joint3DComponent& joint, Entity bodyA, 
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
 
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
 
@@ -2470,12 +3203,12 @@ bool PhysicsSystem::loadPrismaticJoint3D(Joint3DComponent& joint, Entity bodyA, 
             float offset = limitsMin;
             limitsMin -= offset;
             limitsMax -= offset;
-            Log::warn("Prismatic 3D joint limits did not include 0. Normalized range to [{0}, {1}]", limitsMin, limitsMax);
+            Log::warn("Prismatic 3D joint limits did not include 0. Normalized range to [%f, %f]", limitsMin, limitsMax);
         }else if (limitsMax < 0.0f){
             float offset = limitsMax;
             limitsMin -= offset;
             limitsMax -= offset;
-            Log::warn("Prismatic 3D joint limits did not include 0. Normalized range to [{0}, {1}]", limitsMin, limitsMax);
+            Log::warn("Prismatic 3D joint limits did not include 0. Normalized range to [%f, %f]", limitsMin, limitsMax);
         }
 
         if (std::fabs(limitsMax - limitsMin) < 1.0e-6f){
@@ -2513,6 +3246,7 @@ bool PhysicsSystem::loadPrismaticJoint3D(Joint3DComponent& joint, Entity bodyA, 
 
         world3D.AddConstraint(joint.joint);
         joint.type = Joint3DType::PRISMATIC;
+        joint.needUpdateMotor = true; // fixedUpdate applies it
 
     }else{
         Log::error("Cannot create joint, error in bodyA or bodyB");
@@ -2527,6 +3261,10 @@ bool PhysicsSystem::loadSwingTwistJoint3D(Joint3DComponent& joint, Entity bodyA,
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2617,6 +3355,10 @@ bool PhysicsSystem::loadSixDOFJoint3D(Joint3DComponent& joint, Entity bodyA, Ent
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
 
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
 
@@ -2694,6 +3436,10 @@ bool PhysicsSystem::loadPathJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
 
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
 
@@ -2740,6 +3486,11 @@ bool PhysicsSystem::loadPathJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
     return true;
 }
 
+// A gear or rack reads these constraints, so it waits for them without it being an error
+static bool isJoint3DReady(const Joint3DComponent& joint){
+    return joint.joint && !joint.needUpdateJoint;
+}
+
 bool PhysicsSystem::loadGearJoint3D(Joint3DComponent& joint, Entity bodyA, Entity bodyB, Entity hingeA, Entity hingeB, int numTeethGearA, int numTeethGearB){
     Signature signatureA = scene->getSignature(bodyA);
     Signature signatureB = scene->getSignature(bodyB);
@@ -2747,6 +3498,10 @@ bool PhysicsSystem::loadGearJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
     Signature signatureHingeB = scene->getSignature(hingeB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2761,6 +3516,10 @@ bool PhysicsSystem::loadGearJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
 
             if ((myHingeA.type != Joint3DType::HINGE) || (myHingeB.type != Joint3DType::HINGE)){
                 Log::error("Cannot create joint, hingeA or hingeB is not hinge type");
+                return false;
+            }
+
+            if (!isJoint3DReady(myHingeA) || !isJoint3DReady(myHingeB)){
                 return false;
             }
 
@@ -2781,8 +3540,11 @@ bool PhysicsSystem::loadGearJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
             lockBodyA->SetCollisionGroup(JPH::CollisionGroup(group_filter, 0, 0));
             lockBodyB->SetCollisionGroup(JPH::CollisionGroup(group_filter, 0, 1));
 
-            JPH::HingeConstraintSettings* hingeSetA = (JPH::HingeConstraintSettings*)((JPH::HingeConstraint*)myHingeA.joint)->GetConstraintSettings().GetPtr();
-            JPH::HingeConstraintSettings* hingeSetB = (JPH::HingeConstraintSettings*)((JPH::HingeConstraint*)myHingeB.joint)->GetConstraintSettings().GetPtr();
+            // each call builds a new object, the Ref keeps it alive
+            JPH::Ref<JPH::ConstraintSettings> hingeRefA = myHingeA.joint->GetConstraintSettings();
+            JPH::Ref<JPH::ConstraintSettings> hingeRefB = myHingeB.joint->GetConstraintSettings();
+            JPH::HingeConstraintSettings* hingeSetA = (JPH::HingeConstraintSettings*)hingeRefA.GetPtr();
+            JPH::HingeConstraintSettings* hingeSetB = (JPH::HingeConstraintSettings*)hingeRefB.GetPtr();
 
             if (numTeethGearA <= 0 || numTeethGearB <= 0){
                 Log::warn("Gear 3D joint received non-positive teeth count. Clamping to at least 1.");
@@ -2791,8 +3553,9 @@ bool PhysicsSystem::loadGearJoint3D(Joint3DComponent& joint, Entity bodyA, Entit
             }
 
             JPH::GearConstraintSettings settings;
-            settings.mHingeAxis1 = hingeSetA->mHingeAxis1;
-            settings.mHingeAxis2 = hingeSetB->mHingeAxis1;
+            // those axes are local to each hinge's first body, these settings take world ones
+            settings.mHingeAxis1 = myHingeA.joint->GetBody1()->GetRotation() * hingeSetA->mHingeAxis1;
+            settings.mHingeAxis2 = myHingeB.joint->GetBody1()->GetRotation() * hingeSetB->mHingeAxis1;
             settings.SetRatio(numTeethGearA, numTeethGearB);
 
             joint.joint = settings.Create(*lockBodyA, *lockBodyB);
@@ -2821,6 +3584,10 @@ bool PhysicsSystem::loadRackAndPinionJoint3D(Joint3DComponent& joint, Entity bod
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
 
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
+
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
 
@@ -2834,6 +3601,10 @@ bool PhysicsSystem::loadRackAndPinionJoint3D(Joint3DComponent& joint, Entity bod
 
             if ((myHinge.type != Joint3DType::HINGE) || (mySlider.type != Joint3DType::PRISMATIC)){
                 Log::error("Cannot create joint, hinge or slider is not hinge and prismatic (slider) types");
+                return false;
+            }
+
+            if (!isJoint3DReady(myHinge) || !isJoint3DReady(mySlider)){
                 return false;
             }
 
@@ -2854,8 +3625,11 @@ bool PhysicsSystem::loadRackAndPinionJoint3D(Joint3DComponent& joint, Entity bod
             lockBodyA->SetCollisionGroup(JPH::CollisionGroup(group_filter, 0, 0));
             lockBodyB->SetCollisionGroup(JPH::CollisionGroup(group_filter, 0, 1));
 
-            JPH::HingeConstraintSettings* hingeSetA = (JPH::HingeConstraintSettings*)((JPH::HingeConstraint*)myHinge.joint)->GetConstraintSettings().GetPtr();
-            JPH::SliderConstraintSettings* sliderSetB = (JPH::SliderConstraintSettings*)((JPH::SliderConstraint*)mySlider.joint)->GetConstraintSettings().GetPtr();
+            // each call builds a new object, the Ref keeps it alive
+            JPH::Ref<JPH::ConstraintSettings> hingeRef = myHinge.joint->GetConstraintSettings();
+            JPH::Ref<JPH::ConstraintSettings> sliderRef = mySlider.joint->GetConstraintSettings();
+            JPH::HingeConstraintSettings* hingeSetA = (JPH::HingeConstraintSettings*)hingeRef.GetPtr();
+            JPH::SliderConstraintSettings* sliderSetB = (JPH::SliderConstraintSettings*)sliderRef.GetPtr();
 
             if (numTeethRack <= 0 || numTeethGear <= 0 || rackLength <= 0){
                 Log::warn("RackAndPinion 3D joint received non-positive ratio inputs. Clamping to at least 1.");
@@ -2865,13 +3639,14 @@ bool PhysicsSystem::loadRackAndPinionJoint3D(Joint3DComponent& joint, Entity bod
             }
 
             JPH::RackAndPinionConstraintSettings settings;
-            settings.mHingeAxis = hingeSetA->mHingeAxis1;
-            settings.mSliderAxis = sliderSetB->mSliderAxis2;
+            // those axes are local to each joint's first body, these settings take world ones
+            settings.mHingeAxis = myHinge.joint->GetBody1()->GetRotation() * hingeSetA->mHingeAxis1;
+            settings.mSliderAxis = mySlider.joint->GetBody1()->GetRotation() * sliderSetB->mSliderAxis1;
             settings.SetRatio(numTeethRack, rackLength, numTeethGear);
 
             joint.joint = settings.Create(*lockBodyA, *lockBodyB);
 
-            ((JPH::GearConstraint *)joint.joint)->SetConstraints(myHinge.joint, mySlider.joint);
+            ((JPH::RackAndPinionConstraint *)joint.joint)->SetConstraints(myHinge.joint, mySlider.joint);
             world3D.AddConstraint(joint.joint);
             joint.type = Joint3DType::RACKANDPINON;
         }else{
@@ -2892,6 +3667,10 @@ bool PhysicsSystem::loadPulleyJoint3D(Joint3DComponent& joint, Entity bodyA, Ent
     Signature signatureB = scene->getSignature(bodyB);
 
     if (signatureA.test(scene->getComponentId<Body3DComponent>()) && signatureB.test(scene->getComponentId<Body3DComponent>())){
+
+        if (!prepareJoint3D(joint, bodyA, bodyB)){
+            return false;
+        }
 
         Body3DComponent myBodyA = scene->getComponent<Body3DComponent>(bodyA);
         Body3DComponent myBodyB = scene->getComponent<Body3DComponent>(bodyB);
@@ -2929,17 +3708,116 @@ bool PhysicsSystem::loadPulleyJoint3D(Joint3DComponent& joint, Entity bodyA, Ent
     return true;
 }
 
+static bool usesJoint3D(Scene* scene, const Joint3DComponent& other, const Joint3DComponent& joint){
+    if (other.type == Joint3DType::GEAR){
+        return scene->findComponent<Joint3DComponent>(other.hingeA) == &joint || scene->findComponent<Joint3DComponent>(other.hingeB) == &joint;
+    }
+    if (other.type == Joint3DType::RACKANDPINON){
+        return scene->findComponent<Joint3DComponent>(other.hinge) == &joint || scene->findComponent<Joint3DComponent>(other.slider) == &joint;
+    }
+    return false;
+}
+
 void PhysicsSystem::destroyJoint3D(Joint3DComponent& joint){
     if (joint.joint){
         // Parked like a body, the Ref keeping the constraint alive until the flush.
-        if (steppingWorld3D){
+        if (steppingWorld3D || insideCallback3D){
             pendingJointDestroy3D.push_back(joint.joint);
         }else{
             world3D.RemoveConstraint(joint.joint);
         }
 
         joint.joint = NULL;
+
+        // A gear or rack keeps reading this constraint, even after its bodies are gone
+        auto joints = scene->getComponentArray<Joint3DComponent>();
+        for (size_t i = 0; i < joints->size(); i++){
+            Joint3DComponent& other = joints->getComponentFromIndex(i);
+            if (other.joint && usesJoint3D(scene, other, joint)){
+                destroyJoint3D(other);
+            }
+        }
     }
+}
+
+// same shift as the limits in loadPrismaticJoint3D
+static float getPrismaticLimitsOffset3D(const Joint3DComponent& joint){
+    float limitsMin = std::min(joint.limitsMin, joint.limitsMax);
+    float limitsMax = std::max(joint.limitsMin, joint.limitsMax);
+
+    if (limitsMin > 0.0f) return limitsMin;
+    if (limitsMax < 0.0f) return limitsMax;
+    return 0.0f;
+}
+
+static JPH::EMotorState getJoint3DMotorStateToJolt(Joint3DMotorState state){
+    if (state == Joint3DMotorState::VELOCITY){
+        return JPH::EMotorState::Velocity;
+    }else if (state == Joint3DMotorState::POSITION){
+        return JPH::EMotorState::Position;
+    }else if (state == Joint3DMotorState::POSITION_AND_VELOCITY){
+        return JPH::EMotorState::PositionAndVelocity;
+    }
+
+    return JPH::EMotorState::Off;
+}
+
+void PhysicsSystem::updateJointMotor3D(Joint3DComponent& joint){
+    // applied later while Jolt steps or runs an activation callback
+    if (steppingWorld3D || insideCallback3D){
+        joint.needUpdateMotor = true;
+        return;
+    }
+
+    joint.needUpdateMotor = false;
+
+    if (!joint.joint){
+        return;
+    }
+
+    JPH::MotorSettings motorSettings(std::max(joint.motorFrequency, 0.0f), std::max(joint.motorDamping, 0.0f));
+    float maxForce = (joint.motorMaxForce > 0.0f) ? joint.motorMaxForce : FLT_MAX;
+    motorSettings.SetForceLimit(maxForce);
+    motorSettings.SetTorqueLimit(maxForce);
+    JPH::EMotorState motorState = getJoint3DMotorStateToJolt(joint.motorState);
+    JPH::EMotorState previousState = JPH::EMotorState::Off;
+
+    if (joint.joint->GetSubType() == JPH::EConstraintSubType::Hinge){
+        JPH::HingeConstraint* hinge = (JPH::HingeConstraint*)joint.joint;
+        previousState = hinge->GetMotorState();
+        hinge->GetMotorSettings() = motorSettings;
+        hinge->SetTargetAngularVelocity(Angle::defaultToRad(joint.motorTargetVelocity));
+        hinge->SetTargetAngle(Angle::defaultToRad(joint.motorTargetPosition));
+        hinge->SetMotorState(motorState);
+    }else if (joint.joint->GetSubType() == JPH::EConstraintSubType::Slider){
+        JPH::SliderConstraint* slider = (JPH::SliderConstraint*)joint.joint;
+        previousState = slider->GetMotorState();
+        slider->GetMotorSettings() = motorSettings;
+        slider->SetTargetVelocity(joint.motorTargetVelocity);
+        slider->SetTargetPosition(joint.motorTargetPosition - getPrismaticLimitsOffset3D(joint));
+        slider->SetMotorState(motorState);
+    }else{
+        return;
+    }
+
+    // a motor turned off wakes them too, or a held body would stay asleep
+    if (motorState != JPH::EMotorState::Off || previousState != JPH::EMotorState::Off){
+        getBodyInterface3D().ActivateConstraint(joint.joint);
+    }
+}
+
+float PhysicsSystem::getJointPosition3D(const Joint3DComponent& joint) const{
+    if (!joint.joint){
+        return 0.0f;
+    }
+
+    if (joint.joint->GetSubType() == JPH::EConstraintSubType::Hinge){
+        return Angle::radToDefault(((JPH::HingeConstraint*)joint.joint)->GetCurrentAngle());
+    }else if (joint.joint->GetSubType() == JPH::EConstraintSubType::Slider){
+        return ((JPH::SliderConstraint*)joint.joint)->GetCurrentPosition() + getPrismaticLimitsOffset3D(joint);
+    }
+
+    return 0.0f;
 }
 
 void PhysicsSystem::addBroadPhaseLayer3D(uint8_t index, uint32_t groupsToInclude){
@@ -2968,12 +3846,7 @@ void PhysicsSystem::load(){
 #ifdef DORIAX_PHYSICS_2D
     auto bodies2d = scene->getComponentArray<Body2DComponent>();
     for (size_t i = 0; i < bodies2d->size(); i++){
-        Body2DComponent& body = bodies2d->getComponentFromIndex(i);
-        Entity entity = bodies2d->getEntity(i);
-
-        if (loadBody2D(entity) && b2Body_IsValid(body.body)){
-            updateBody2DPosition(scene->getSignature(entity), entity, body);
-        }
+        loadAndPlaceBody2D(bodies2d->getEntity(i));
     }
 
     auto joints2d = scene->getComponentArray<Joint2DComponent>();
@@ -2989,12 +3862,7 @@ void PhysicsSystem::load(){
 #ifdef DORIAX_PHYSICS_3D
     auto bodies3d = scene->getComponentArray<Body3DComponent>();
     for (size_t i = 0; i < bodies3d->size(); i++){
-        Body3DComponent& body = bodies3d->getComponentFromIndex(i);
-        Entity entity = bodies3d->getEntity(i);
-
-        if (loadBody3D(entity) && !body.body.IsInvalid()){
-            updateBody3DPosition(scene->getSignature(entity), entity, body);
-        }
+        loadAndPlaceBody3D(bodies3d->getEntity(i));
     }
 
     auto joints3d = scene->getComponentArray<Joint3DComponent>();
@@ -3003,6 +3871,14 @@ void PhysicsSystem::load(){
         if ((joint.needUpdateJoint || !joint.joint)
             && loadJoint3D(joints3d->getEntity(i), joint)){
             joint.needUpdateJoint = false;
+        }
+    }
+
+    auto characters3d = scene->getComponentArray<Character3DComponent>();
+    for (size_t i = 0; i < characters3d->size(); i++){
+        Character3DComponent& character = characters3d->getComponentFromIndex(i);
+        if (needsCharacterLoad3D(characters3d->getEntity(i), character)){
+            loadCharacter3D(characters3d->getEntity(i));
         }
     }
 #endif
@@ -3048,6 +3924,20 @@ void PhysicsSystem::fixedUpdate(double dt){
         Joint2DComponent& joint = joints2d->getComponentFromIndex(i);
         Entity entity = joints2d->getEntity(i);
 
+        // Box2D ties a mouse joint only to bodyA, its target body follows bodyB here
+        if (joint.type == Joint2DType::MOUSE && b2Joint_IsValid(joint.joint)){
+            Body2DComponent* bodyB = scene->findComponent<Body2DComponent>(joint.bodyB);
+            if (!bodyB || !b2Body_IsValid(bodyB->body)){
+                destroyJoint2D(joint);
+            }else if (b2Body_IsEnabled(bodyB->body) != b2Body_IsEnabled(joint.targetBody)){
+                if (b2Body_IsEnabled(bodyB->body)){
+                    b2Body_Enable(joint.targetBody);
+                }else{
+                    b2Body_Disable(joint.targetBody);
+                }
+            }
+        }
+
         if (joint.needUpdateJoint || !b2Joint_IsValid(joint.joint)){
             if (loadJoint2D(entity, joint)){
                 joint.needUpdateJoint = false;
@@ -3059,21 +3949,24 @@ void PhysicsSystem::fixedUpdate(double dt){
     if (b2World_IsValid(world2D)){
         if (bodies2d->size() > 0){
             int32_t subSteps = 4;
+            steppingWorld2D = true;
             b2World_Step(world2D, fixedStep, subSteps);
+            steppingWorld2D = false;
+            flushPendingDestroys2D();
         }
 
         b2BodyEvents events = b2World_GetBodyEvents(world2D);
         for (int i = 0; i < events.moveCount; ++i){
             const b2BodyMoveEvent* event = events.moveEvents + i;
 
+            // the step's events can name an entity destroyed during it
             Entity entity = reinterpret_cast<uintptr_t>(event->userData);
-            Signature signature = scene->getSignature(entity);
 
             // a following body is on its way to the Transform, the last step of the frame puts it there
             Body2DComponent* body = scene->findComponent<Body2DComponent>(entity);
             if (body && body->followingTransform){
                 if (Engine::getFixedStepsLeft() == 1){
-                    updateBody2DPosition(signature, entity, *body);
+                    updateBody2DPosition(scene->getSignature(entity), entity, *body);
                 }
                 continue;
             }
@@ -3115,6 +4008,25 @@ void PhysicsSystem::fixedUpdate(double dt){
                 joint.needUpdateJoint = false;
             }
         }
+        if (joint.needUpdateMotor){
+            updateJointMotor3D(joint);
+        }
+    }
+
+    // before the step, like the bodies they push and stand on
+    auto characters3d = scene->getComponentArray<Character3DComponent>();
+    for (int i = 0; i < characters3d->size(); i++){
+        Entity entity = characters3d->getEntity(i);
+
+        if (needsCharacterLoad3D(entity, characters3d->getComponentFromIndex(i))){
+            loadCharacter3D(entity);
+        }
+
+        // a load runs scripts too
+        Character3DComponent* character = scene->findComponent<Character3DComponent>(entity);
+        if (character && character->character){
+            updateCharacter3D(entity, fixedStep);
+        }
     }
 
     if (bodies3d->size() > 0){
@@ -3132,6 +4044,9 @@ void PhysicsSystem::fixedUpdate(double dt){
 
 		StepScope stepScope(this);
 		world3D.Update(fixedStep, cCollisionSteps, temp_allocator, job_system);
+	}else{
+		// characters queued outside a step
+		flushPendingDestroys3D();
 	}
 
 	for (int i = 0; i < bodies3d->size(); i++){
@@ -3181,6 +4096,17 @@ void PhysicsSystem::interpolate(double alpha){
             updateTransformFromBody3D(entity, body, (float)alpha);
         }
     }
+
+    auto characters3d = scene->getComponentArray<Character3DComponent>();
+    for (size_t i = 0; i < characters3d->size(); i++){
+        Character3DComponent& character = characters3d->getComponentFromIndex(i);
+        Entity entity = characters3d->getEntity(i);
+        Transform* transform = scene->findComponent<Transform>(entity);
+
+        if (transform && transform->worldPosition == character.syncedPosition){
+            updateTransformFromCharacter3D(entity, character, (float)alpha);
+        }
+    }
 #endif
 }
 
@@ -3200,6 +4126,11 @@ void PhysicsSystem::onComponentRemoved(Entity entity, ComponentId componentId) {
 	} else if (componentId == scene->getComponentId<Joint2DComponent>()) {
 		Joint2DComponent& joint2d = scene->getComponent<Joint2DComponent>(entity);
 		destroyJoint2D(joint2d);
+	} else if (componentId == scene->getComponentId<TilemapComponent>()) {
+		// boxes built from these tiles go with them
+		if (Body2DComponent* body2d = scene->findComponent<Body2DComponent>(entity)) {
+			body2d->needUpdateShapes = true;
+		}
 	}
 #endif
 #ifdef DORIAX_PHYSICS_3D
@@ -3211,6 +4142,9 @@ void PhysicsSystem::onComponentRemoved(Entity entity, ComponentId componentId) {
 	} else if (componentId == scene->getComponentId<Joint3DComponent>()) {
 		Joint3DComponent& joint3d = scene->getComponent<Joint3DComponent>(entity);
 		destroyJoint3D(joint3d);
+	} else if (componentId == scene->getComponentId<Character3DComponent>()) {
+		Character3DComponent& character3d = scene->getComponent<Character3DComponent>(entity);
+		destroyCharacter3D(character3d);
 	}
 #endif
 }

@@ -203,6 +203,11 @@ namespace doriax {
         std::map<int,float> axisValue;
     } Gamepad;
 
+    /// `Input` is a static polling class that provides the current keyboard, mouse, touch, and gamepad
+    /// state at any point during a frame. Use it inside `onUpdate` or `onFixedUpdate` to check whether
+    /// a key or button is held down. For event-based input (press/release and controller
+    /// connect/disconnect notifications), subscribe to the Engine callback events instead.
+    /// https://docs.doriax.org/reference/classes/input/
     class DORIAX_API Input {
 
         friend class Engine;
@@ -245,32 +250,67 @@ namespace doriax {
 
     public:
 
+        /// Returns `true` while the given key is held down. Use `D_KEY_*` constants in C++ and
+        /// `Input.KEY_*` in Lua for the key code.
         static bool isKeyPressed(int key);
+        /// Returns `true` while the given mouse button is held down. Use `D_MOUSE_BUTTON_*` constants in
+        /// C++ and `Input.MOUSE_BUTTON_*` in Lua.
         static bool isMousePressed(int button);
+        /// Returns `true` if there is at least one active touch contact.
         static bool isTouch();
+        /// Returns `true` while the mouse cursor is inside the canvas boundary.
         static bool isMouseEntered();
 
+        /// Current cursor position in canvas coordinates. Updated every frame; use for hover detection in
+        /// `onUpdate`.
         static Vector2 getMousePosition();
+        /// Accumulated scroll wheel delta since the last frame, in `(xoffset, yoffset)`. Reset each frame.
         static Vector2 getMouseScroll();
+        /// Returns the current position of the touch contact identified by `pointer`. Use findTouchIndex to
+        /// convert a pointer ID to an array index if needed.
         static Vector2 getTouchPosition(int pointer);
 
+        /// Returns all active touch contacts. Each `Touch` has `int pointer` and `Vector2 position`.
         static std::vector<Touch> getTouches();
+        /// Returns the count of currently active touch contacts.
         static size_t numTouches();
 
+        /// Returns `true` while a controller with the given id is connected. Ids are assigned per platform
+        /// and are sparse — enumerate connected controllers with getGamepadId, not by assuming ids
+        /// `0..numGamepads()-1`.
         static bool isGamepadConnected(int id);
+        /// Returns the human-readable name of the controller with the given id, or an empty string if it is
+        /// not connected.
         static std::string getGamepadName(int id);
+        /// Returns `true` while the given button is held down on controller `id`. Use `D_GAMEPAD_BUTTON_*`
+        /// constants in C++ and `Input.GAMEPAD_BUTTON_*` in Lua. Returns `false` for an unknown controller.
         static bool isGamepadButtonPressed(int id, int button);
+        /// Returns the current value of an analog axis on controller `id`, in the range `-1.0`…`1.0`. Use
+        /// `D_GAMEPAD_AXIS_*` constants in C++ and `Input.GAMEPAD_AXIS_*` in Lua. Returns `0.0` for an
+        /// unknown controller.
         static float getGamepadAxis(int id, int axis);
 
+        /// Returns all connected controllers. Each `Gamepad` holds an `int id`, a `std::string name`, and
+        /// the current button and axis state. In Lua, iterate with numGamepads and getGamepadId instead.
         static std::vector<Gamepad> getGamepads();
+        /// Returns the count of currently connected controllers. This is a count, not the highest id —
+        /// combine it with getGamepadId to iterate.
         static size_t numGamepads();
         // Gamepad ids are sparse (they can have gaps after a disconnect), so
         // iterate connected pads by dense index: getGamepadId(0..numGamepads()-1).
+        /// Returns the real id of the `index`-th connected controller, or `-1` if `index` is out of range.
+        /// Because gamepad ids are sparse (they can have gaps after a disconnect), this is the correct way
+        /// to enumerate connected controllers:
         static int getGamepadId(size_t index);
 
+        /// Returns the current modifier key bitmask. Check individual modifiers with bitwise AND.
         static int getModifiers();
 
+        /// Returns the index into the getTouches array for the given pointer ID. Returns `SIZE_MAX` if not
+        /// found.
         static size_t findTouchIndex(int pointer);
+        /// Returns the internal index of the controller with the given id, or `SIZE_MAX` if it is not
+        /// connected. Most code should use isGamepadConnected and getGamepadId instead.
         static size_t findGamepadIndex(int id);
     };
 }

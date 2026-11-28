@@ -354,10 +354,9 @@ RayReturn Ray::intersects(const Body2D& body) const{
     size_t shapeIndex = 0;
     for (int i = 0; i < returnCount; ++i){
         b2ShapeId shapeid = shapeIds[i];
-        const b2RayCastInput rayCastInput = {bOrigin, translation, 1.0};
-        b2CastOutput castOutput = b2Shape_RayCast(shapeid, &rayCastInput);
+        b2WorldCastOutput castOutput = b2Shape_CastRay(shapeid, bOrigin, translation);
 
-        if (castOutput.hit && castOutput.fraction < closestFraction){
+        if (castOutput.hit && !Box2DAux::startsInside(castOutput.normal) && castOutput.fraction < closestFraction){
             closestFraction = castOutput.fraction;
             intersectionPoint = castOutput.point;
             intersectionNormal = castOutput.normal;
@@ -391,10 +390,9 @@ RayReturn Ray::intersects(const Body2D& body, size_t shape) const{
     b2Vec2 translation = b2Sub(bEnd, bOrigin);
 
     b2ShapeId shapeid = bodycomp.shapes[shape].shape;
-    const b2RayCastInput rayCastInput = {bOrigin, translation, 1.0};
-    b2CastOutput castOutput = b2Shape_RayCast(shapeid, &rayCastInput);
+    b2WorldCastOutput castOutput = b2Shape_CastRay(shapeid, bOrigin, translation);
 
-    if (castOutput.hit){
+    if (castOutput.hit && !Box2DAux::startsInside(castOutput.normal)){
         Vector3 point = Vector3(castOutput.point.x * ptmScale, castOutput.point.y * ptmScale, 0);
         Vector3 normal = Vector3(castOutput.normal.x, castOutput.normal.y, 0);
 
@@ -511,6 +509,12 @@ RayReturn Ray::intersects(Scene* scene, RayFilter raytest, bool onlyStatic, uint
 
         // The Box2D world is created lazily; with no 2D bodies in the scene there is nothing to hit.
         if (!b2World_IsValid(world)){
+            return {false, 0, Vector3(0,0,0), Vector3(0,0,0), NULL_ENTITY, 0};
+        }
+
+        // Box2D locks the world during a step
+        if (scene->getSystem<PhysicsSystem>()->isSteppingWorld2D()){
+            Log::error("Cannot cast a 2D ray while the physics world is stepping");
             return {false, 0, Vector3(0,0,0), Vector3(0,0,0), NULL_ENTITY, 0};
         }
 

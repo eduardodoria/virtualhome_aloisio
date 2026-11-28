@@ -113,6 +113,11 @@ namespace doriax {
 
     // Google Mobile Ads on Android and iOS. Results arrive as events at the start of a frame,
     // and loading a format again replaces its ad.
+    /// Google Mobile Ads on Android and iOS: banner, interstitial, rewarded, rewarded interstitial and
+    /// app open ads, plus Google's consent form (User Messaging Platform). Exports include the SDK only
+    /// when Google AdMob is enabled in the project's Android or iOS settings. Everywhere else the calls
+    /// still compile and run, and report `errorNotAvailable` through their events.
+    /// https://docs.doriax.org/reference/classes/admob/
     class DORIAX_API AdMob {
 
         friend class Engine;
@@ -158,6 +163,9 @@ namespace doriax {
         static const int errorNotAvailable = -1;
         static const int errorNotLoaded = -2;
 
+        /// Starts Google Mobile Ads with the request settings made so far. `onInitialized` fires when it is
+        /// ready, and `isInitialized()` is true from then on. Call it once consent allows ad requests
+        /// (`canRequestAds()`), and load the first ads in `onInitialized`.
         static void initialize();
         static bool isInitialized();
 
@@ -169,21 +177,41 @@ namespace doriax {
         static void setPersonalization(AdMobPersonalization personalization);
         static AdMobPersonalization getPersonalization();
         // Hashed ids the SDKs print to the device log; these devices get test ads
+        /// Devices that get test ads, by the hashed ID Google Mobile Ads prints to the device log (Logcat
+        /// or the Xcode console). The consent debug settings also apply only to these devices. In Lua, pass
+        /// a table of strings.
         static void setTestDeviceIds(const std::vector<std::string>& ids);
         static std::vector<std::string> getTestDeviceIds();
 
         // Shows the consent form when needed; CHILD age restriction asks as under the age of consent
+        /// Updates the user's consent information and shows Google's consent form when the user still has
+        /// to answer, as Google's policies require in the EEA, the UK, Switzerland and some US states. Call
+        /// it at every launch, before `initialize()`. `onConsentUpdated(errorCode, message)` reports the
+        /// result, with `errorCode` 0 on success. Without AdMob in the build it reports
+        /// `errorNotAvailable`.
         static void requestConsent();
+        /// Makes the next `requestConsent()` on a test device act as if the user were in that region, to
+        /// see the consent form from anywhere. Defaults to `DISABLED`.
         static void setConsentDebugGeography(AdMobDebugGeography geography);
         static AdMobDebugGeography getConsentDebugGeography();
+        /// The consent state Google has stored. `canRequestAds()` is true once the consent allows ad
+        /// requests, including consent from an earlier launch. Without AdMob in the build they return
+        /// `UNKNOWN` and `false`.
         static AdMobConsentStatus getConsentStatus();
         static bool canRequestAds();
         // A game must offer a way to reopen the form when this is true
+        /// When `isPrivacyOptionsRequired()` is true, the game must offer a way back to the consent form,
+        /// such as a Privacy button in its settings, which calls `showPrivacyOptionsForm()`. Closing the
+        /// form reports through `onConsentUpdated`.
         static bool isPrivacyOptionsRequired();
         static void showPrivacyOptionsForm();
+        /// Forgets the stored consent, so the next `requestConsent()` asks again. Meant for testing.
         static void resetConsent();
 
         // An adaptive banner takes the screen width when loaded; load it again after rotation
+        /// Loads a banner and shows it over the game as soon as it loads, replacing any banner already
+        /// there. `onAdLoaded(BANNER)` or `onAdFailedToLoad(BANNER, ...)` reports the result. An `ADAPTIVE`
+        /// banner takes the screen width when it loads, so load it again after the screen rotates.
         static void loadBannerAd(const std::string& adUnitId, AdMobBannerSize size = AdMobBannerSize::ADAPTIVE, AdMobBannerPosition position = AdMobBannerPosition::BOTTOM);
         static bool isBannerAdLoaded();
         static void showBannerAd();
@@ -215,12 +243,19 @@ namespace doriax {
         static void showAppOpenAd();
 
         // Sent with rewards to the server-side verification callback
+        /// Data passed to the server-side verification callback of rewarded ads, which lets your server
+        /// confirm a reward before granting it. It applies to the rewarded and rewarded interstitial ads
+        /// shown after the call.
         static void setServerSideVerificationOptions(const std::string& userId, const std::string& customData);
 
         // Volume of video ads, relative to the game
+        /// Volume of video ads relative to the game, from 0 to 1, and whether they play muted. Match them
+        /// to the game's own volume settings.
         static void setAppVolume(float volume);
         static void setAppMuted(bool muted);
 
+        /// Opens Google's Ad Inspector, which shows the requests and mediation results of each ad unit. It
+        /// only opens on a test device. `onAdInspectorClosed(errorCode, message)` fires when it closes.
         static void openAdInspector();
 
         static FunctionSubscribe<void()> onInitialized;

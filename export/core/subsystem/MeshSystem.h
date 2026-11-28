@@ -17,6 +17,11 @@
 #include "component/TerrainComponent.h"
 #include "component/TilemapComponent.h"
 #include "component/Transform.h"
+#include "component/KeyframeTracksComponent.h"
+#include "component/TranslateTracksComponent.h"
+#include "component/RotateTracksComponent.h"
+#include "component/ScaleTracksComponent.h"
+#include "component/MorphTracksComponent.h"
 #include "math/Ray.h"
 
 #include <future>
@@ -34,6 +39,16 @@ namespace tinygltf {
 }
 
 namespace doriax{
+
+    // Keys a GLTF animation channel gives its track
+    struct DORIAX_API ModelTrackKeys{
+        std::string path;
+        KeyframeTracksComponent keyframe;
+        TranslateTracksComponent translate;
+        RotateTracksComponent rotate;
+        ScaleTracksComponent scale;
+        MorphTracksComponent morph;
+    };
 
     class DORIAX_API MeshSystem : public SubSystem {
 
@@ -95,6 +110,10 @@ namespace doriax{
         static bool getFileSizeInBytes(size_t *filesize_out, std::string *err, const std::string &filepath, void *userdata);
         // An FBX is read from its imported .glb, with texture URIs still relative to the FBX
         static bool loadGLTFFile(tinygltf::TinyGLTF& loader, tinygltf::Model* model, std::string* err, std::string* warn, const std::string& filename);
+        // The GLTF clip or node of that name, -1 if none or repeated
+        template<typename T>
+        static int findUniqueGLTFName(const std::vector<T>& values, const std::string& name);
+        static bool getGLTFChannelKeys(const ModelComponent& model, int animation, int channel, ModelTrackKeys& keys);
         static std::string getAsyncModelLoadScenePrefix(const Scene* scene);
         static std::string getAsyncModelLoadKey(const Scene* scene, const std::string& filename);
         std::string getAsyncModelLoadKey(const std::string& filename) const;
@@ -217,9 +236,14 @@ namespace doriax{
             bool autoTransparency;
             bool lodEnabled;
             float lodBias;
-            std::string customShader;
-            std::string customDepthShader;
-            ShaderUniformValues shaderUniforms;
+            float vertexOffsetMax;
+            // what setShader and its values gave each material, in their order
+            struct MaterialShader{
+                std::string shader;
+                ShaderUniformValues shaderUniforms;
+                ShaderTextureValues shaderTextures;
+            };
+            std::vector<MaterialShader> shaders;
         };
         typedef std::map<std::pair<int, std::string>, MeshSettings> MeshSettingsByNode;
         MeshSettingsByNode collectMeshSettings(Entity entity, const ModelComponent& model, const std::string& filename) const;
@@ -229,6 +253,9 @@ namespace doriax{
         std::vector<std::pair<MeshComponent*, int>> findMorphTargets(Entity entity, const ModelComponent& model, const std::string& name) const;
 
         bool loadGLTF(Entity entity, const std::string filename, bool asyncLoad=false, bool skipEntities=false, bool changeRootTransform=true);
+        // False when the clip has no channel for that node and path
+        static bool getModelTrackKeys(const ModelComponent& model, const std::string& animation, const std::string& node, const std::string& path, ModelTrackKeys& keys);
+        void setModelTrackKeys(Entity track, ModelTrackKeys& keys);
         bool loadOBJ(Entity entity, const std::string filename, bool asyncLoad=false);
 
         // Parses a model file into ModelPool without a scene, for SceneManager::preloadScene().
@@ -268,6 +295,10 @@ namespace doriax{
         void cancelAsyncModelLoad(Entity entity, const std::string& filename);
 
         bool createOrUpdateSprite(SpriteComponent& sprite, MeshComponent& mesh);
+        // sprite bounds ahead of the first update, so scripts read them in init()
+        void prepareSpriteBounds();
+        // vertex data on the CPU, so not still waiting to be built or loaded
+        static bool hasGeometry(const MeshComponent& mesh);
         bool createOrUpdateTerrain(TerrainComponent& terrain, MeshComponent& mesh, Transform& transform);
         bool createOrUpdateMeshPolygon(MeshPolygonComponent& polygon, MeshComponent& mesh);
         bool createOrUpdateTilemap(TilemapComponent& tilemap, MeshComponent& mesh);

@@ -54,6 +54,13 @@ void load_scene_Casa_126876070() {
     }
 
     if (_scene_Casa_126876070_needsInit) {
+        _scene_Casa_126876070->prepareScripts();
+    }
+    if (_scene_HUD_106726932_needsInit) {
+        _scene_HUD_106726932->prepareScripts();
+    }
+
+    if (_scene_Casa_126876070_needsInit) {
         initScripts(_scene_Casa_126876070);
     }
     if (_scene_HUD_106726932_needsInit) {
@@ -94,6 +101,13 @@ void add_scene_Casa_126876070() {
     }
 
     if (_scene_Casa_126876070_needsInit) {
+        _scene_Casa_126876070->prepareScripts();
+    }
+    if (_scene_HUD_106726932_needsInit) {
+        _scene_HUD_106726932->prepareScripts();
+    }
+
+    if (_scene_Casa_126876070_needsInit) {
         initScripts(_scene_Casa_126876070);
     }
     if (_scene_HUD_106726932_needsInit) {
@@ -120,6 +134,10 @@ void load_scene_HUD_106726932() {
 
     if (_scene_HUD_106726932_needsInit) {
         create_scene_HUD_106726932(_scene_HUD_106726932);
+    }
+
+    if (_scene_HUD_106726932_needsInit) {
+        _scene_HUD_106726932->prepareScripts();
     }
 
     if (_scene_HUD_106726932_needsInit) {
@@ -156,6 +174,10 @@ void add_scene_HUD_106726932() {
     }
 
     if (_scene_HUD_106726932_needsInit) {
+        _scene_HUD_106726932->prepareScripts();
+    }
+
+    if (_scene_HUD_106726932_needsInit) {
         initScripts(_scene_HUD_106726932);
     }
 }
@@ -179,6 +201,10 @@ void load_scene_Carregando_3822087788() {
 
     if (_scene_Carregando_3822087788_needsInit) {
         create_scene_Carregando_3822087788(_scene_Carregando_3822087788);
+    }
+
+    if (_scene_Carregando_3822087788_needsInit) {
+        _scene_Carregando_3822087788->prepareScripts();
     }
 
     if (_scene_Carregando_3822087788_needsInit) {
@@ -212,6 +238,10 @@ void add_scene_Carregando_3822087788() {
 
     if (_scene_Carregando_3822087788_needsInit) {
         create_scene_Carregando_3822087788(_scene_Carregando_3822087788);
+    }
+
+    if (_scene_Carregando_3822087788_needsInit) {
+        _scene_Carregando_3822087788->prepareScripts();
     }
 
     if (_scene_Carregando_3822087788_needsInit) {

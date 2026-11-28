@@ -13,6 +13,7 @@
 #endif
 #ifdef DORIAX_PHYSICS_3D
 #include "object/physics/Body3D.h"
+#include "object/physics/Character3D.h"
 #include "object/physics/Contact3D.h"
 #include "object/physics/CollideShapeResult3D.h"
 #endif
@@ -28,21 +29,30 @@
 
 using namespace doriax;
 
-LuaFunctionBase::LuaFunctionBase(lua_State *vm, const std::string &func): m_vm(vm) {
+static void reportError(const std::string& error){
+    #ifdef DORIAX_CRASH_GUARD
+    auto& crashHandler = FunctionSubscribeGlobal::getCrashHandler();
+    if (crashHandler) {
+        crashHandler("Lua Script Error", error);
+        return;
+    }
+    #endif
+    Log::error("Lua Error: %s", error.c_str());
+}
+
+LuaFunctionBase::LuaFunctionBase(lua_State *vm, const std::string &func): m_vm(LuaBinding::getLuaState()) {
     // get the function
-    lua_getglobal(m_vm, func.c_str());
+    lua_getglobal(vm, func.c_str());
 
-    store_function();
+    store_function(vm);
 }
 
-LuaFunctionBase::LuaFunctionBase(lua_State *vm): m_vm(vm) {
-    store_function();
+LuaFunctionBase::LuaFunctionBase(lua_State *vm): m_vm(LuaBinding::getLuaState()) {
+    store_function(vm);
 }
 
-LuaFunctionBase::LuaFunctionBase(const LuaFunctionBase &other): m_vm(other.m_vm), m_generation(other.m_generation) {
-    // copy the registry reference
-    lua_rawgeti(m_vm, LUA_REGISTRYINDEX, other.m_func);
-    m_func = luaL_ref(m_vm, LUA_REGISTRYINDEX);
+LuaFunctionBase::LuaFunctionBase(const LuaFunctionBase &other) {
+    copy_function(other);
 }
 
 LuaFunctionBase::~LuaFunctionBase(){
@@ -52,32 +62,54 @@ LuaFunctionBase::~LuaFunctionBase(){
 LuaFunctionBase& LuaFunctionBase::operator=(const LuaFunctionBase &other){
     if (this != &other) {
         release();
-        m_vm = other.m_vm;
-        m_generation = other.m_generation;
-        lua_rawgeti(m_vm, LUA_REGISTRYINDEX, other.m_func);
-        m_func = luaL_ref(m_vm, LUA_REGISTRYINDEX);
+        copy_function(other);
     }
     return *this;
 }
 
-void LuaFunctionBase::release(){
-    // the main state, m_vm can be a coroutine already collected
-    lua_State* L = LuaBinding::getLuaState();
-    if (L && LuaBinding::getLuaStateGeneration() == m_generation) {
-        luaL_unref(L, LUA_REGISTRYINDEX, m_func);
+bool LuaFunctionBase::is_alive() const{
+    return LuaBinding::getLuaState() && LuaBinding::getLuaStateGeneration() == m_generation;
+}
+
+bool LuaFunctionBase::can_call(int args){
+    if (!is_alive())
+        return false;
+
+    // the arguments are pushed unchecked, LUA_MINSTACK is for the call and its errors
+    if (!lua_checkstack(m_vm, args + LUA_MINSTACK)) {
+        reportError("stack overflow calling a function");
+        return false;
+    }
+
+    return true;
+}
+
+void LuaFunctionBase::copy_function(const LuaFunctionBase &other){
+    m_vm = other.m_vm;
+    m_generation = other.m_generation;
+    if (is_alive()) {
+        // copy the registry reference
+        lua_rawgeti(m_vm, LUA_REGISTRYINDEX, other.m_func);
+        m_func = luaL_ref(m_vm, LUA_REGISTRYINDEX);
     }
 }
 
-void LuaFunctionBase::store_function(){
+void LuaFunctionBase::release(){
+    if (is_alive()) {
+        luaL_unref(m_vm, LUA_REGISTRYINDEX, m_func);
+    }
+}
+
+void LuaFunctionBase::store_function(lua_State *vm){
     // ensure it's a function
-    if (!lua_isfunction(m_vm, -1)) {
+    if (!lua_isfunction(vm, -1)) {
         // throw an exception; you'd use your own exception class here
         // of course, but for sake of simplicity i use runtime_error
-        lua_pop(m_vm, 1);
+        lua_pop(vm, 1);
         throw std::runtime_error("not a valid function");
     }
     // store it in registry for later use
-    m_func = luaL_ref(m_vm, LUA_REGISTRYINDEX);
+    m_func = luaL_ref(vm, LUA_REGISTRYINDEX);
     m_generation = LuaBinding::getLuaStateGeneration();
 }
 
@@ -91,16 +123,7 @@ void LuaFunctionBase::call(int args, int results) {
         std::string error = LuaBinding::getLuaStackErrorString(m_vm, -1);
         lua_pop(m_vm, 1);
 
-        #ifdef DORIAX_CRASH_GUARD
-        auto& crashHandler = FunctionSubscribeGlobal::getCrashHandler();
-        if (crashHandler) {
-            crashHandler("Lua Script Error", error);
-        } else {
-            Log::error("Lua Error: %s", error.c_str());
-        }
-        #else
-        Log::error("Lua Error: %s", error.c_str());
-        #endif
+        reportError(error);
 
         // Push nil values to satisfy the expected results count
         for (int i = 0; i < results; i++) {
@@ -167,7 +190,7 @@ void LuaFunctionBase::push_value(lua_State *vm, bool b){
 }
 
 void LuaFunctionBase::push_value(lua_State *vm, const std::string &s){
-    lua_pushstring(vm, s.c_str());
+    lua_pushlstring(vm, s.data(), s.size());
 }
 
 void LuaFunctionBase::push_value(lua_State *vm, wchar_t s){
@@ -207,6 +230,12 @@ void LuaFunctionBase::push_value(lua_State *vm, Body3D o){
         throw luabridge::makeErrorCode(luabridge::ErrorCode::LuaStackOverflow);
 }
 
+// Lua gets the body or the character itself
+void LuaFunctionBase::push_value(lua_State *vm, Collider3D o){
+    if (!(o.isCharacter3D() ? luabridge::push<Character3D>(vm, o.getCharacter3D()) : luabridge::push<Body3D>(vm, o.getBody3D())))
+        throw luabridge::makeErrorCode(luabridge::ErrorCode::LuaStackOverflow);
+}
+
 void LuaFunctionBase::push_value(lua_State *vm, Contact3D o){
     if (!luabridge::push<Contact3D>(vm, o))
         throw luabridge::makeErrorCode(luabridge::ErrorCode::LuaStackOverflow);
@@ -241,7 +270,10 @@ bool LuaFunctionBase::get_value<bool>(lua_State* vm){
 
 template <>
 std::string LuaFunctionBase::get_value<std::string>(lua_State* vm){
-    std::string val = lua_tostring(vm, -1);
+    // nil after a script error, or any value without a string form
+    size_t len = 0;
+    const char* str = lua_tolstring(vm, -1, &len);
+    std::string val(str ? str : "", len);
     lua_pop(vm, 1);
     return val;
 }

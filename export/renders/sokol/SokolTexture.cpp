@@ -67,14 +67,16 @@ SokolTexture::SokolTexture(){
     image.id = SG_INVALID_ID;
     sampler.id = SG_INVALID_ID;
     view.id = SG_INVALID_ID;
+    colorFormat = ColorFormat::RGBA;
 }
 
-SokolTexture::SokolTexture(const SokolTexture& rhs): image(rhs.image), sampler(rhs.sampler), view(rhs.view) {}
+SokolTexture::SokolTexture(const SokolTexture& rhs): image(rhs.image), sampler(rhs.sampler), view(rhs.view), colorFormat(rhs.colorFormat) {}
 
 SokolTexture& SokolTexture::operator=(const SokolTexture& rhs){
     image = rhs.image;
     sampler = rhs.sampler;
     view = rhs.view;
+    colorFormat = rhs.colorFormat;
     return *this;
 }
 
@@ -214,9 +216,10 @@ sg_image SokolTexture::generateMipmaps(const sg_image_desc* desc_){
             const unsigned char* srcslice = source + (slice * source_width * source_height * pixel_size);
             unsigned char* miptarget = target + (slice * target_width * target_height * pixel_size);
 
-            for (int x = 0; x < target_width; ++x)
+            // row by row, as the pixels lie in memory
+            for (int y = 0; y < target_height; ++y)
             {
-                for (int y = 0; y < target_height; ++y)
+                for (int x = 0; x < target_width; ++x)
                 {
                     for (int chanell = 0; chanell < pixel_size; ++chanell)
                     {
@@ -316,9 +319,10 @@ bool SokolTexture::createTexture(
     sampler_desc.wrap_u = getWrap(wrapU);
     sampler_desc.wrap_v = getWrap(wrapV);
 
-    // all faces of a mip level must be in one contiguous memory block
+    // all faces of a mip level must be in one contiguous memory block, and a
+    // queued upload reads it later, when the source can be gone
     unsigned char* combined = NULL;
-    if (numFaces > 1){
+    if (numFaces > 1 || Engine::isAsyncThread()){
         size_t total_size = 0;
         for (int f = 0; f < numFaces; f++){
             total_size += size[f];
@@ -505,6 +509,14 @@ void SokolTexture::createTextureView(const char* label){
     }
 }
 
+sg_pixel_format SokolTexture::getRenderTargetFormat(ColorFormat format){
+    switch (format){
+        case ColorFormat::RED: return SG_PIXELFORMAT_R8;
+        case ColorFormat::RGBA16F: return SG_PIXELFORMAT_RGBA16F;
+        default: return SG_PIXELFORMAT_RGBA8;
+    }
+}
+
 bool SokolTexture::createFramebufferTexture(
             TextureType type, bool depth, bool shadowMap, int width, int height,
             TextureFilter minFilter, TextureFilter magFilter, TextureWrap wrapU, TextureWrap wrapV,
@@ -542,8 +554,9 @@ bool SokolTexture::createFramebufferTexture(
         img_desc.pixel_format = SG_PIXELFORMAT_DEPTH;
         img_desc.label = "framebuffer-depth-image";
     } else {
-        img_desc.pixel_format = (colorFormat == ColorFormat::RED) ? SG_PIXELFORMAT_R8 : SG_PIXELFORMAT_RGBA8;
+        img_desc.pixel_format = getRenderTargetFormat(colorFormat);
         img_desc.label = "framebuffer-color-image";
+        this->colorFormat = colorFormat;
     }
 
     if (Engine::isAsyncThread()){
@@ -588,6 +601,7 @@ void SokolTexture::destroyTexture(){
     image.id = SG_INVALID_ID;
     sampler.id = SG_INVALID_ID;
     view.id = SG_INVALID_ID;
+    colorFormat = ColorFormat::RGBA;
 }
 
 uint32_t SokolTexture::getGLHandler() const{
@@ -643,6 +657,10 @@ uint32_t SokolTexture::getViewId() const{
 bool SokolTexture::isViewValid(uint32_t viewId){
     if (viewId == SG_INVALID_ID || !sg_isvalid()) return false;
     return sg_query_view_state({viewId}) == SG_RESOURCESTATE_VALID;
+}
+
+ColorFormat SokolTexture::getColorFormat() const{
+    return colorFormat;
 }
 
 bool SokolTexture::isCreated(){
